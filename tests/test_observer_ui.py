@@ -146,23 +146,30 @@ def test_observer_http_405_xss_escaping_copy_context_age_and_sse(tmp_path: Path)
         # 304 Not Modified on matching fp
         assert _req(host, port, "GET", f"/api/board?fp={data['fp']}")[0] == 304
 
-        # On-demand /api/step expands full spec
+        # On-demand /api/step expands full spec and structured dependency titles/states
         st_s, _, body_s = _req(host, port, "GET", "/api/step?id=s_wh")
         assert st_s == 200 and "Full canary approval context" in json.loads(body_s)["step"]["spec"]
+        st_l, _, body_l = _req(host, port, "GET", "/api/step?id=s_locked")
+        assert st_l == 200
+        locked_detail = json.loads(body_l)
+        assert locked_detail["dep_steps"] == [{"id": "s_pre", "text": "Run bench suite", "state": "blocked", "met": False}]
 
         # SSE emits fp cleanly
         st_sse, hdrs_sse, body_sse = _req(host, port, "GET", "/api/events?once=1")
         assert st_sse == 200 and "text/event-stream" in hdrs_sse.get("Content-Type", "")
         assert f'"fp": "{data["fp"]}"' in body_sse.decode("utf-8")
 
-        # HTML: strict CSP, zero <form>/<input>/innerHTML, XSS escaped, Copy Context button & dep-state lock rendered
+        # HTML: strict CSP, zero <form>/<input>/innerHTML, soft calm light UI, drawer + XSS escaping
         st_h, hdrs_h, body_h = _req(host, port, "GET", "/")
         assert st_h == 200 and "form-action 'none'" in hdrs_h.get("Content-Security-Policy", "")
         html_str = body_h.decode("utf-8")
         assert "<form" not in html_str.lower() and "<input" not in html_str.lower() and "innerHTML" not in html_str
+        assert "--bg: #F6F5F2" in html_str and "--alert: #C94536" in html_str and "--accent: #3A6A9B" in html_str
         assert "Copy Context" in html_str and 'data-copy-step-id="s_wh"' in html_str
-        assert "s_pre(blocked)" in html_str
-        assert "b-l1" in html_str and "b-l2" in html_str
+        assert 'id="detail-drawer"' in html_str and "After Run bench" in html_str
+        assert 'join("\\n")' in html_str  # ensure raw JS escape stays valid
+        # Machine clutter kept off main view (moved into on-demand drawer)
+        assert "kpi-strip" not in html_str and "s_pre(blocked)" not in html_str
         assert "<script>x</script>" not in html_str and "&lt;script&gt;x&lt;/script&gt;" in html_str
         assert "<b>unsafe-ref</b>" not in html_str and "&lt;b&gt;unsafe-ref&lt;/b&gt;" in html_str
     finally:

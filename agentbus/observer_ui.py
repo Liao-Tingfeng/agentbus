@@ -1,12 +1,13 @@
 """Physically read-only local browser observer UI for agentbus.
 
-Agent-Native philosophy: Agents write via 6 atomic MCP tools; humans observe without Jira drag.
+Soft, calm, light-first editorial minimalism (inspired by Things 3 & Apple Notes):
 - Storage layer: strictly `BoardStore(read_only=True)` (SQLite `mode=ro`).
 - HTTP layer: strictly `GET` and `HEAD` (`POST`/`PUT`/`PATCH`/`DELETE`/`OPTIONS` return `405`).
 - Network layer: binds `127.0.0.1:8788` by default and refuses non-loopback unless explicitly allowed.
-- Frontend: single-file stdlib + Swiss grid HTML/CSS + pure-DOM vanilla JS (`textContent` only, zero `innerHTML`, zero forms, zero CDN).
-- Ergonomics: live elapsed age on active cards (`12m`/`6h`, flags >=24h stale), dependency state locks (`s_pre:blocked`),
-  review-tier badges (`L1`/`L2`), on-demand `/api/step?id=...` spec accordion, and read-only Copy Context button on `waiting_human`.
+- Frontend: single-file stdlib + pure-DOM vanilla JS (`textContent` & `createElementNS` only,
+  zero `innerHTML`, zero `<form>`/`<input>`, zero CDN).
+- Restraint: calm off-white canvas, soft white cards, ONLY neutral grays + 1 calm accent + 1 warm alert,
+  and a single quiet 7px dot indicator per step; full details live in the slide-out drawer (`/api/step`).
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import os
 import signal
 import sys
 import threading
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,9 @@ DEFAULT_PORT = int(os.environ.get("AGENTBUS_OBSERVER_PORT", "8788"))
 DEFAULT_LOCALE = os.environ.get("AGENTBUS_LOCALE", "en")
 VALID_FILTER_SCOPES = ("", "all", *VALID_SCOPES)
 
+_WEEKDAYS_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
 _STATE_ORDER = {
     "waiting_human": 0,
     "active": 1,
@@ -44,76 +48,94 @@ _STATE_ORDER = {
     "cancelled": 7,
 }
 
-_STATE_META = {
-    "waiting_human": ("!", "Needs Human", "待拍板", "st-wh"),
-    "active": ("▶", "Active", "进行中", "st-act"),
-    "needs_review": ("◎", "Needs Review", "待验证", "st-rev"),
-    "blocked": ("⏸", "Blocked", "已阻塞", "st-blk"),
-    "waiting_time": ("◷", "Scheduled", "挂起待唤醒", "st-wt"),
-    "planned": ("→", "Planned", "计划中", "st-pln"),
-    "done": ("✓", "Done", "已完成", "st-done"),
-    "cancelled": ("×", "Cancelled", "已取消", "st-can"),
-}
-
-_PROJ_STATUS_CLASS = {
-    "waiting_human": "ps-wh",
-    "blocked": "ps-blk",
-    "active": "ps-act",
-    "review": "ps-rev",
-    "planned": "ps-pln",
-    "done": "ps-done",
-    "archived": "ps-done",
+_STATE_LABELS = {
+    "en": {
+        "waiting_human": "Needs You",
+        "active": "In Progress",
+        "needs_review": "In Review",
+        "blocked": "Blocked",
+        "waiting_time": "Scheduled",
+        "planned": "Up Next",
+        "done": "Done",
+        "cancelled": "Cancelled",
+    },
+    "zh": {
+        "waiting_human": "待你处理",
+        "active": "进行中",
+        "needs_review": "待复核",
+        "blocked": "受阻",
+        "waiting_time": "待提醒",
+        "planned": "待安排",
+        "done": "已完成",
+        "cancelled": "已取消",
+    },
 }
 
 _SCOPE_LABELS = {
-    "en": {"all": "All", "work": "work", "research": "research", "personal": "personal", "quant": "quant"},
-    "zh": {"all": "全部", "work": "工作 work", "research": "研究 research", "personal": "个人 personal", "quant": "量化 quant"},
+    "en": {"all": "All", "work": "Work", "research": "Research", "personal": "Life", "quant": "Quant"},
+    "zh": {"all": "全部", "work": "工作", "research": "研究", "personal": "生活", "quant": "量化"},
 }
 
 _UI_STRINGS = {
     "en": {
-        "title": "agentbus Observer",
-        "subtitle": "Agent-Native task blackboard · physically read-only projection",
-        "quiet_banner": "No waiting_human decisions or open inbox items in this scope.",
-        "waiting_human": "Needs Human",
-        "open_inbox": "Open Inbox",
-        "no_wh": "No items waiting on human",
-        "no_inbox": "No open inbox items",
-        "projects_hd": "Projects",
-        "projects_sub": "Stable spatial order · zero write controls",
-        "no_projects": "No active projects in this scope",
-        "no_steps": "No open steps",
-        "milestones": "Timeline (Due / Wake)",
-        "no_milestones": "No upcoming deadlines or wakes",
-        "recent_done": "Completed (Last 24h)",
-        "no_done": "No steps completed in the last 24h",
+        "title": "AgentBus",
+        "ro_hint": "Read-only",
+        "no_projects": "Nothing active in this view",
+        "no_steps": "All clear",
+        "wait_prefix": "After ",
+        "dep_waiting": "Waiting",
+        "more_steps": "+{n} more",
+        "upcoming": "Upcoming",
+        "no_milestones": "No upcoming dates",
+        "needs_action": "Needs Your Attention",
+        "no_actions": "Nothing waiting on you",
+        "recent_done": "Done Today",
+        "copy": "Copy",
         "copy_ctx": "Copy Context",
         "copied": "Copied",
-        "details": "Details",
-        "kpi": ("Needs Human", "Active", "Blocked", "In Review", "Dep-Locked", "Open Inbox", "Done 24h"),
+        "close": "Close",
+        "live_ok": "Synced",
+        "drawer_loading": "Loading…",
+        "drawer_no_spec": "No extra notes.",
+        "drawer_deps": "Waiting on",
+        "drawer_spec": "Notes",
     },
     "zh": {
-        "title": "agentbus 观测台",
-        "subtitle": "Agent 原生任务黑板 · 严格物理只读投影",
-        "quiet_banner": "当前作用域无待拍板步骤，也无未关闭交接单。",
-        "waiting_human": "待拍板",
-        "open_inbox": "未关 Inbox",
-        "no_wh": "无待拍板项",
-        "no_inbox": "无未关交接单",
-        "projects_hd": "项目进度",
-        "projects_sub": "固定空间排位 · 零写入控件",
-        "no_projects": "该作用域下暂无活跃项目",
-        "no_steps": "当前无未完步骤",
-        "milestones": "时间轴（截止 / 唤醒）",
-        "no_milestones": "近期无截止或唤醒节点",
-        "recent_done": "近 24h 新完工成果",
-        "no_done": "近 24 小时暂无新完工步骤",
-        "copy_ctx": "复制上下文",
+        "title": "AgentBus",
+        "ro_hint": "只读同步",
+        "no_projects": "这里暂时没有进行中的事项",
+        "no_steps": "目前都处理完了",
+        "wait_prefix": "等 ",
+        "dep_waiting": "待前置",
+        "more_steps": "还有 {n} 项",
+        "upcoming": "近期日程",
+        "no_milestones": "近期没有截止日程",
+        "needs_action": "需要你处理",
+        "no_actions": "暂时没有需要你拍板的事",
+        "recent_done": "今天已完成",
+        "copy": "复制",
+        "copy_ctx": "复制详情",
         "copied": "已复制",
-        "details": "详情",
-        "kpi": ("待拍板", "进行中", "已阻塞", "待验证", "待前置", "未关 Inbox", "24h 完工"),
+        "close": "关闭",
+        "live_ok": "实时同步",
+        "drawer_loading": "加载中…",
+        "drawer_no_spec": "暂无补充说明。",
+        "drawer_deps": "前置事项",
+        "drawer_spec": "详细说明",
     },
 }
+
+_SVG_CHECK = (
+    '<svg class="ic-chk" viewBox="0 0 14 14" aria-hidden="true">'
+    '<path d="M3.2 7.4 L5.8 10.0 L11.0 4.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>'
+    "</svg>"
+)
+
+_SVG_CLOSE = (
+    '<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">'
+    '<path d="M4 4 L12 12 M12 4 L4 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>'
+    "</svg>"
+)
 
 _CSP_HEADER = (
     "default-src 'none'; "
@@ -176,11 +198,34 @@ def _fmt_ts(iso_ts: str | None, short: bool = False) -> str:
     if not raw:
         return ""
     if len(raw) == 10:
-        return raw[5:] if short else raw
+        return raw[5:].replace("-", "/") if short else raw
     dt = _parse_utc(raw)
     if dt is None:
         return raw[:16]
-    return dt.strftime("%m-%d %H:%MZ") if short else dt.strftime("%Y-%m-%d %H:%MZ")
+    return dt.strftime("%m/%d %H:%MZ") if short else dt.strftime("%Y-%m-%d %H:%MZ")
+
+
+def _fmt_date_human(iso_val: str | None, today: date, loc: str) -> tuple[str, str, bool]:
+    """Return `(mmdd, natural_label, is_urgent)` e.g. `('01/01', '明天', True)`."""
+    raw = str(iso_val or "").strip()[:10]
+    if not raw:
+        return "", "", False
+    try:
+        d = date.fromisoformat(raw)
+    except ValueError:
+        return raw[5:].replace("-", "/"), raw[5:].replace("-", "/"), False
+    mmdd = d.strftime("%m/%d")
+    delta = (d - today).days
+    is_zh = loc == "zh"
+    if delta < 0:
+        return mmdd, (f"已超 {-delta} 天" if is_zh else f"{-delta}d overdue"), True
+    if delta == 0:
+        return mmdd, ("今天" if is_zh else "Today"), True
+    if delta == 1:
+        return mmdd, ("明天" if is_zh else "Tomorrow"), True
+    if delta == 2:
+        return mmdd, ("后天" if is_zh else "In 2 days"), False
+    return mmdd, (f"{delta} 天后" if is_zh else f"In {delta}d"), False
 
 
 def _step_sort_key(step: dict[str, Any]) -> tuple[int, int, int, int, str]:
@@ -193,6 +238,11 @@ def _step_sort_key(step: dict[str, Any]) -> tuple[int, int, int, int, str]:
         int(step.get("sort_order", 50)),
         str(step.get("id") or ""),
     )
+
+
+def _short_text(text: str, max_chars: int = 12) -> str:
+    s = " ".join(str(text or "").split())
+    return s if len(s) <= max_chars else s[: max_chars - 1] + "…"
 
 
 def build_observer_payload(
@@ -212,6 +262,8 @@ def build_observer_payload(
         raise ValueError(f"Invalid scope '{scope}'; expected one of all, {', '.join(VALID_SCOPES)}")
     effective_scope = "" if clean_scope in ("", "all") else clean_scope
     ref_now = now_utc or datetime.now(timezone.utc)
+    local_now = ref_now.astimezone() if now_utc is None else ref_now
+    today_local = local_now.date()
 
     all_board = store.read_board(
         scope="",
@@ -221,10 +273,13 @@ def build_observer_payload(
     )
     all_projects = all_board.get("projects", [])
     scope_counts: dict[str, int] = {"all": len(all_projects), **{s: 0 for s in VALID_SCOPES}}
+    step_title_map: dict[str, str] = {}
     for p in all_projects:
         sc = p.get("scope", "")
         if sc in scope_counts:
             scope_counts[sc] += 1
+        for st in p.get("steps", []):
+            step_title_map[st["id"]] = str(st.get("text") or st["id"])
 
     board = (
         all_board
@@ -264,7 +319,18 @@ def build_observer_payload(
             if not s.get("is_ready", True) and st not in ("done", "cancelled"):
                 counts["unready"] += 1
             age_label, is_stale = format_elapsed_age(s.get("updated_at"), now_utc=ref_now)
-            s_out = {**s, "age_label": age_label, "is_stale": bool(is_stale and st == "active")}
+            unmet_titles = [step_title_map.get(uid, uid) for uid in (s.get("unmet_deps") or [])]
+            eff_date = s.get("due_date") or s.get("wake_at")
+            mmdd, cd_lbl, is_urg = _fmt_date_human(eff_date, today_local, loc)
+            s_out = {
+                **s,
+                "age_label": age_label,
+                "is_stale": bool(is_stale and st == "active"),
+                "unmet_dep_titles": unmet_titles,
+                "date_mmdd": mmdd,
+                "date_label": cd_lbl,
+                "date_urgent": is_urg,
+            }
             hydrated_steps.append(s_out)
             if st == "waiting_human":
                 ha = str(s.get("human_action") or "").strip()
@@ -281,6 +347,9 @@ def build_observer_payload(
                         "text": s["text"],
                         "owner": s.get("owner", ""),
                         "artifact_ref": s.get("artifact_ref", ""),
+                        "due_date": s.get("due_date"),
+                        "date_label": cd_lbl,
+                        "date_urgent": is_urg,
                         "updated_at": s.get("updated_at", ""),
                         "age_label": age_label,
                         "has_spec": bool(s.get("has_spec", False)),
@@ -322,22 +391,34 @@ def build_observer_payload(
     counts["recent_done_24h"] = len(recent_done)
 
     proj_name_map = {p["id"]: p["name"] for p in projects_out}
-    milestones = [
-        {
-            "id": m["id"],
-            "project_id": m["project_id"],
-            "project_name": proj_name_map.get(m["project_id"], m["project_id"]),
-            "state": m.get("state", ""),
-            "priority": m.get("priority", "p1"),
-            "due_date": m.get("due_date"),
-            "wake_at": m.get("wake_at"),
-            "text": m["text"],
-            "human_action": m.get("human_action", ""),
-            "is_ready": bool(m.get("is_ready", True)),
-            "has_spec": bool(m.get("has_spec", False)),
-        }
-        for m in board.get("milestones", [])
-    ]
+    milestones = []
+    for m in board.get("milestones", []):
+        eff = m.get("due_date") or m.get("wake_at")
+        mmdd, cd, is_urg = _fmt_date_human(eff, today_local, loc)
+        milestones.append(
+            {
+                "id": m["id"],
+                "project_id": m["project_id"],
+                "project_name": proj_name_map.get(m["project_id"], m["project_id"]),
+                "state": m.get("state", ""),
+                "priority": m.get("priority", "p1"),
+                "due_date": m.get("due_date"),
+                "wake_at": m.get("wake_at"),
+                "mmdd": mmdd,
+                "countdown": cd,
+                "urgent": is_urg,
+                "text": m["text"],
+                "human_action": m.get("human_action", ""),
+                "is_ready": bool(m.get("is_ready", True)),
+                "has_spec": bool(m.get("has_spec", False)),
+            }
+        )
+
+    today_pretty = (
+        f"{today_local.month}月{today_local.day}日 {_WEEKDAYS_ZH[today_local.weekday()]}"
+        if loc == "zh"
+        else f"{today_local.strftime('%b %d')} · {_WEEKDAYS_EN[today_local.weekday()]}"
+    )
 
     return {
         "ok": True,
@@ -347,6 +428,7 @@ def build_observer_payload(
         "scope": effective_scope or "all",
         "generated_at": board.get("generated_at", ""),
         "generated_at_label": _fmt_ts(board.get("generated_at", "")),
+        "today_pretty": today_pretty,
         "scope_counts": scope_counts,
         "counts": counts,
         "waiting_human": waiting_human,
@@ -361,394 +443,934 @@ def _e(val: Any) -> str:
     return html.escape("" if val is None else str(val), quote=True)
 
 
-def _render_priority_badge(priority: str) -> str:
-    p = (priority or "p1").lower()
-    if p == "p0":
-        return '<span class="badge b-p0">P0</span>'
-    if p == "p2":
-        return '<span class="badge b-p2">P2</span>'
-    return ""
+def _merge_human_actions(
+    payload: dict[str, Any],
+    proj_name_map: dict[str, str],
+    loc: str,
+) -> list[dict[str, Any]]:
+    """Merge waiting_human steps (pinned top) + to_agent='human' open inbox, deduped."""
+    scope_labels = _SCOPE_LABELS[loc]
+    actions: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for w in payload.get("waiting_human", []):
+        txt = str(w.get("display_action") or w.get("text") or "").strip()
+        pid = str(w.get("project_id") or "")
+        if not txt or (pid, txt) in seen:
+            continue
+        seen.add((pid, txt))
+        sub_parts = [w.get("project_name") or proj_name_map.get(pid, "")]
+        if w.get("date_label"):
+            sub_parts.append(str(w["date_label"]))
+        actions.append(
+            {
+                "kind": "waiting_human",
+                "step_id": w["id"],
+                "text": txt,
+                "sub": " · ".join(x for x in sub_parts if x),
+                "urgent": True,
+            }
+        )
+    for it in payload.get("inbox", []):
+        if it.get("to_agent") != "human":
+            continue
+        txt = str(it.get("text") or "").strip()
+        pid = str(it.get("project_id") or "")
+        if not txt or (pid, txt) in seen:
+            continue
+        seen.add((pid, txt))
+        sub = proj_name_map.get(pid, "") or scope_labels.get(str(it.get("scope") or ""), "")
+        actions.append(
+            {
+                "kind": "inbox",
+                "text": txt,
+                "sub": sub,
+                "artifact_ref": str(it.get("artifact_ref") or ""),
+                "urgent": False,
+            }
+        )
+    return actions
 
 
-def _render_review_tier_badge(review_tier: str) -> str:
-    rt = (review_tier or "l0").lower()
-    if rt == "l2":
-        return '<span class="badge b-l2" title="L2 cold-start deep red-team">L2</span>'
-    if rt == "l1":
-        return '<span class="badge b-l1" title="L1 fast diff review">L1</span>'
-    return ""
+def _render_dot(state: str, is_ready: bool = True) -> str:
+    if state == "done":
+        return f'<span class="st-dot is-done">{_SVG_CHECK}</span>'
+    if state in ("waiting_human", "blocked"):
+        return '<span class="st-dot is-alert"></span>'
+    if state == "active":
+        return '<span class="st-dot is-accent"></span>'
+    if state == "needs_review":
+        return '<span class="st-dot is-ink"></span>'
+    cls = "st-dot is-ring is-muted" if not is_ready else "st-dot is-ring"
+    return f'<span class="{cls}"></span>'
 
 
 def _render_ssr_body(payload: dict[str, Any]) -> str:
     loc = _norm_locale(payload.get("locale"))
     t = _UI_STRINGS[loc]
     scope_labels = _SCOPE_LABELS[loc]
-    counts = payload["counts"]
     scope_counts = payload["scope_counts"]
     cur_scope = payload["scope"]
 
-    visible_scopes = ["all"] + [sc for sc in VALID_SCOPES if sc in ("work", "research", "personal") or scope_counts.get(sc, 0) > 0]
+    # Clean segmented switcher: show scopes that exist (always Work + Life + All)
+    visible_scopes = ["work", "personal", "all"]
+    for sc in ("research", "quant"):
+        if int(scope_counts.get(sc, 0)) > 0 or cur_scope == sc:
+            visible_scopes.insert(-1, sc)
+
     tabs_html = "".join(
-        f'<a class="tab{" active" if cur_scope == sc else ""}" data-scope="{_e(sc)}" '
+        f'<a class="seg-tab{" active" if cur_scope == sc else ""}" data-scope="{_e(sc)}" '
         f'href="/{"" if sc == "all" else "?scope=" + _e(sc)}">'
-        f'{_e(scope_labels.get(sc, sc))} <span class="cnt">{int(scope_counts.get(sc, 0))}</span></a>'
+        f'{_e(scope_labels.get(sc, sc))}'
+        f'<span class="seg-cnt">{int(scope_counts.get(sc, 0))}</span></a>'
         for sc in visible_scopes
     )
 
-    kpi_labels = t["kpi"]
-    kpis = [
-        (kpi_labels[0], counts["waiting_human"], "k-wh" if counts["waiting_human"] else ""),
-        (kpi_labels[1], counts["active"], "k-act" if counts["active"] else ""),
-        (kpi_labels[2], counts["blocked"], "k-blk" if counts["blocked"] else ""),
-        (kpi_labels[3], counts["needs_review"], "k-rev" if counts["needs_review"] else ""),
-        (kpi_labels[4], counts["unready"], "k-lock" if counts["unready"] else ""),
-        (kpi_labels[5], counts["inbox_open"], "k-inb" if counts["inbox_open"] else ""),
-        (kpi_labels[6], counts["recent_done_24h"], "k-done" if counts["recent_done_24h"] else ""),
-    ]
-    kpi_html = "".join(
-        f'<div class="kpi {_e(cls)}"><div class="kpi-v">{int(v)}</div><div class="kpi-l">{_e(label)}</div></div>'
-        for label, v, cls in kpis
-    )
+    projects = payload["projects"]
+    proj_name_map = {p["id"]: p["name"] for p in projects}
+    done_by_pid: dict[str, list[dict[str, Any]]] = {}
+    for d in payload.get("recent_done", []):
+        done_by_pid.setdefault(d["project_id"], []).append(d)
 
-    wh_items = payload["waiting_human"]
-    inbox_items = payload["inbox"]
-    if not wh_items and not inbox_items:
-        attn_html = f'<section class="quiet-banner">{_e(t["quiet_banner"])}</section>'
-    else:
-        wh_rows = (
-            "".join(
-                f'<div class="attn-row">'
-                f'<div class="attn-top">'
-                f'{_render_priority_badge(w["priority"])}'
-                f'{_render_review_tier_badge(w.get("review_tier", "l0"))}'
-                f'<span class="scope-tag sc-{_e(w["scope"])}">{_e(w["scope"])}</span>'
-                f'<span class="proj-mini">{_e(w["project_name"])}</span>'
-                + (f'<span class="age-pill">{_e(w["age_label"])}</span>' if w.get("age_label") else "")
-                + f'<button type="button" class="copy-btn" data-copy-step-id="{_e(w["id"])}">{_e(t["copy_ctx"])}</button>'
-                f'<button type="button" class="spec-btn" data-step-id="{_e(w["id"])}">{_e(t["details"])}</button>'
-                f'</div>'
-                f'<div class="attn-title">{_e(w["display_action"])}</div>'
-                + (
-                    f'<div class="attn-sub">{_e(w["text"])}</div>'
-                    if w["human_action"] and w["human_action"] != w["text"]
-                    else ""
+    proj_cards: list[str] = []
+    for p in projects:
+        st_key = p["status"]
+        st_tone = "is-alert" if st_key in ("waiting_human", "blocked") else ("is-accent" if st_key == "active" else "is-muted")
+        scope_note = (
+            f'<span class="p-scope">{_e(scope_labels.get(p["scope"], p["scope"]))}</span>'
+            if cur_scope == "all" and p.get("scope")
+            else ""
+        )
+        goal_txt = str(p.get("goal") or "").strip()
+        goal_html = f'<p class="p-goal">{_e(goal_txt)}</p>' if goal_txt else ""
+
+        open_steps = list(p.get("steps", []))
+        shown_open = open_steps[:6]
+        overflow = max(0, len(open_steps) - len(shown_open))
+        proj_done = done_by_pid.get(p["id"], [])[:2]
+
+        rows: list[str] = []
+        for s in shown_open:
+            st = str(s.get("state") or "planned")
+            is_ready = bool(s.get("is_ready", True))
+            st_lbl = _STATE_LABELS[loc].get(st, st)
+            row_cls = ["s-row", f"s-{st}"]
+            if not is_ready:
+                row_cls.append("is-unready")
+
+            hint_html = ""
+            if not is_ready:
+                titles = s.get("unmet_dep_titles") or []
+                dep_txt = (t["wait_prefix"] + _short_text(titles[0], 11)) if titles else t["dep_waiting"]
+                hint_html = f'<span class="s-hint">{_e(dep_txt)}</span>'
+            elif s.get("date_label"):
+                urg_cls = "s-hint is-alert" if s.get("date_urgent") else "s-hint"
+                hint_html = f'<span class="{urg_cls}">{_e(s["date_label"])}</span>'
+
+            rows.append(
+                f'<li class="{" ".join(row_cls)}" role="button" tabindex="0" data-step-id="{_e(s["id"])}">'
+                f'<span class="s-dot-wrap" title="{_e(st_lbl)}">{_render_dot(st, is_ready)}</span>'
+                f'<span class="s-txt">{_e(s["text"])}</span>'
+                f"{hint_html}"
+                "</li>"
+            )
+        for d in proj_done:
+            rows.append(
+                f'<li class="s-row s-done" role="button" tabindex="0" data-step-id="{_e(d["id"])}">'
+                f'<span class="s-dot-wrap" title="{_e(_STATE_LABELS[loc]["done"])}">{_render_dot("done")}</span>'
+                f'<span class="s-txt">{_e(d["text"])}</span>'
+                "</li>"
+            )
+        if overflow > 0:
+            rows.append(f'<li class="s-more">{_e(t["more_steps"].format(n=overflow))}</li>')
+
+        steps_html = (
+            f'<ul class="s-list">{"".join(rows)}</ul>'
+            if rows
+            else f'<div class="soft-empty">{_e(t["no_steps"])}</div>'
+        )
+        proj_cards.append(
+            f'<article class="card p-card">'
+            f'<div class="p-head">'
+            f'<div class="p-title-wrap"><h2 class="p-name">{_e(p["name"])}</h2>{scope_note}</div>'
+            f'<span class="p-status {st_tone}">{_e(p.get("status_label", p["status"]))}</span>'
+            f"</div>"
+            f"{goal_html}"
+            f"{steps_html}"
+            f"</article>"
+        )
+
+    projects_html = "".join(proj_cards) if proj_cards else f'<div class="card soft-empty">{_e(t["no_projects"])}</div>'
+
+    # Right rail 1: Needs Your Attention (top priority card for humans)
+    actions = _merge_human_actions(payload, proj_name_map, loc)
+    act_cnt = f'<span class="sec-cnt">{len(actions)}</span>' if actions else ""
+    if actions:
+        act_rows: list[str] = []
+        for a in actions:
+            dot_cls = "st-dot is-alert" if a["urgent"] else "st-dot is-ring"
+            sub_html = f'<div class="a-sub">{_e(a["sub"])}</div>' if a.get("sub") else ""
+            if a["kind"] == "waiting_human":
+                act_rows.append(
+                    f'<li class="a-row" role="button" tabindex="0" data-step-id="{_e(a["step_id"])}">'
+                    f'<span class="s-dot-wrap"><span class="{dot_cls}"></span></span>'
+                    f'<div class="a-body"><div class="a-txt">{_e(a["text"])}</div>{sub_html}</div>'
+                    f'<button type="button" class="copy-pill" data-copy-step-id="{_e(a["step_id"])}" '
+                    f'title="{_e(t["copy_ctx"])}">{_e(t["copy"])}</button>'
+                    "</li>"
                 )
-                + f'<div class="spec-slot" data-slot-for="{_e(w["id"])}"></div></div>'
-                for w in wh_items
-            )
-            if wh_items
-            else f'<div class="empty-note">{_e(t["no_wh"])}</div>'
+            else:
+                copy_payload = a["text"] + (f"\nref: {a['artifact_ref']}" if a.get("artifact_ref") else "")
+                act_rows.append(
+                    f'<li class="a-row">'
+                    f'<span class="s-dot-wrap"><span class="{dot_cls}"></span></span>'
+                    f'<div class="a-body"><div class="a-txt">{_e(a["text"])}</div>{sub_html}</div>'
+                    f'<button type="button" class="copy-pill" data-copy-text="{_e(copy_payload)}" '
+                    f'title="{_e(t["copy_ctx"])}">{_e(t["copy"])}</button>'
+                    "</li>"
+                )
+        act_body = f'<ul class="a-list">{"".join(act_rows)}</ul>'
+    else:
+        act_body = f'<div class="soft-empty">{_e(t["no_actions"])}</div>'
+
+    # Right rail 2: Upcoming dates (clean, gentle, zero square number boxes)
+    milestones = payload.get("milestones", [])
+    if milestones:
+        ms_rows = "".join(
+            f'<li class="m-row" role="button" tabindex="0" data-step-id="{_e(m["id"])}">'
+            f'<span class="m-date">{_e(m.get("mmdd", ""))}</span>'
+            f'<span class="m-txt">{_e(m.get("human_action") or m["text"])}</span>'
+            f'<span class="m-cd{" is-alert" if m.get("urgent") else ""}">{_e(m.get("countdown", ""))}</span>'
+            "</li>"
+            for m in milestones[:6]
         )
-        inb_rows = (
-            "".join(
-                f'<div class="attn-row">'
-                f'<div class="attn-top">'
-                f'{_render_priority_badge(x["priority"])}'
-                f'<span class="to-pill{" to-human" if x["to_agent"] == "human" else ""}">→ {_e(x["to_agent"])}</span>'
-                f'<span class="scope-tag sc-{_e(x["scope"])}">{_e(x["scope"])}</span>'
-                f'<span class="meta-dim">{_e(x["kind"])} · {_e(x["status"])} · {_e(x["id"])}</span>'
-                f'</div>'
-                f'<div class="attn-title">{_e(x["text"])}</div>'
-                + (f'<div class="attn-sub mono">{_e(x["artifact_ref"])}</div>' if x.get("artifact_ref") else "")
-                + "</div>"
-                for x in inbox_items
-            )
-            if inbox_items
-            else f'<div class="empty-note">{_e(t["no_inbox"])}</div>'
+        ms_body = f'<ul class="m-list">{ms_rows}</ul>'
+    else:
+        ms_body = f'<div class="soft-empty">{_e(t["no_milestones"])}</div>'
+
+    # Right rail 3: Completed today (quiet subtle footer only when non-empty)
+    recent_done = payload.get("recent_done", [])
+    done_section = ""
+    if recent_done:
+        done_rows = "".join(
+            f'<li class="d-row" role="button" tabindex="0" data-step-id="{_e(d["id"])}">'
+            f'<span class="s-dot-wrap">{_render_dot("done")}</span>'
+            f'<span class="d-txt">{_e(d["text"])}</span>'
+            "</li>"
+            for d in recent_done[:5]
         )
-        attn_html = (
-            '<section class="attn-grid">'
-            f'<div class="panel panel-wh"><div class="panel-hd">{_e(t["waiting_human"])} <span>{len(wh_items)}</span></div>{wh_rows}</div>'
-            f'<div class="panel panel-inb"><div class="panel-hd">{_e(t["open_inbox"])} <span>{len(inbox_items)}</span></div>{inb_rows}</div>'
+        done_section = (
+            '<section class="card rail-card rail-done" id="recent-done-sec">'
+            f'<div class="sec-hd"><span>{_e(t["recent_done"])}</span><span class="sec-cnt">{len(recent_done)}</span></div>'
+            f'<ul class="d-list">{done_rows}</ul>'
             "</section>"
         )
 
-    proj_cards: list[str] = []
-    for idx, p in enumerate(payload["projects"], 1):
-        st_cls = _PROJ_STATUS_CLASS.get(p["status"], "ps-pln")
-        step_rows: list[str] = []
-        for s in p["steps"]:
-            icon, en_lbl, zh_lbl, ic_cls = _STATE_META.get(s["state"], ("·", s["state"], s["state"], "st-pln"))
-            st_lbl = zh_lbl if loc == "zh" else en_lbl
-            meta_bits: list[str] = []
-            if s.get("due_date"):
-                meta_bits.append(f'due {_e(s["due_date"])}')
-            if s.get("wake_at"):
-                meta_bits.append(f'wake {_e(_fmt_ts(s["wake_at"], short=True))}')
-            if s.get("owner"):
-                meta_bits.append(_e(s["owner"]))
-
-            age_html = ""
-            if s.get("state") in ("active", "waiting_human", "needs_review", "blocked") and s.get("age_label"):
-                stale_cls = " stale" if s.get("is_stale") else ""
-                age_html = f'<span class="age-pill{stale_cls}" title="Updated {_e(s.get("updated_at", ""))}">{_e(s["age_label"])}</span>'
-
-            dep_html = ""
-            if not s.get("is_ready", True):
-                details = s.get("unmet_dep_details") or [{"id": x, "state": "?"} for x in (s.get("unmet_deps") or [])]
-                unmet_txt = ", ".join(f"{d['id']}({d['state']})" for d in details)
-                dep_html = f'<span class="dep-lock">🔒 {_e(unmet_txt)}</span>'
-            elif s.get("depends_on"):
-                dep_html = '<span class="dep-ok">✓ deps met</span>'
-
-            spec_btn = (
-                f'<button type="button" class="spec-btn" data-step-id="{_e(s["id"])}">'
-                f'{"Spec" if s.get("has_spec") else _e(t["details"])}</button>'
-            )
-            step_rows.append(
-                f'<li class="step-item{" is-unready" if not s.get("is_ready", True) else ""}">'
-                f'<div class="step-line">'
-                f'<span class="st-ic {_e(ic_cls)}" title="{_e(st_lbl)}">{_e(icon)}</span>'
-                f'{_render_priority_badge(s.get("priority", "p1"))}'
-                f'{_render_review_tier_badge(s.get("review_tier", "l0"))}'
-                f'<span class="step-text">{_e(s["text"])}</span>'
-                f'{age_html}'
-                f'{spec_btn}'
-                f'</div>'
-                f'<div class="step-meta"><span class="mono">{_e(s["id"])}</span>'
-                + (f'<span>{" · ".join(meta_bits)}</span>' if meta_bits else "")
-                + f'{dep_html}</div>'
-                f'<div class="spec-slot" data-slot-for="{_e(s["id"])}"></div></li>'
-            )
-        steps_block = (
-            f'<ul class="step-list">{"".join(step_rows)}</ul>'
-            if step_rows
-            else f'<div class="empty-note">{_e(t["no_steps"])}</div>'
-        )
-        proj_cards.append(
-            f'<article class="card">'
-            f'<div class="card-hd">'
-            f'<div class="card-title-wrap">'
-            f'<span class="proj-idx">{idx:02d}</span>'
-            f'<h3 class="card-title">{_e(p["name"])}</h3>'
-            f'<span class="scope-tag sc-{_e(p["scope"])}">{_e(p["scope"])}</span>'
-            f'<span class="track-tag">{_e(p.get("track", ""))}</span>'
-            f'</div>'
-            f'<div class="card-badges">'
-            f'<span class="done-cnt">✓ {int(p.get("done_count", 0))}</span>'
-            f'<span class="proj-st {_e(st_cls)}">{_e(p.get("status_label", p["status"]))}</span>'
-            f'</div>'
-            f'</div>'
-            f'{steps_block}'
-            f'</article>'
-        )
-
-    projects_html = "".join(proj_cards) if proj_cards else f'<div class="panel empty-note">{_e(t["no_projects"])}</div>'
-
-    ms_rows = (
-        "".join(
-            f'<div class="side-row">'
-            f'<div class="side-top">'
-            f'<span class="date-tag">{_e(_fmt_ts(m.get("due_date") or m.get("wake_at"), short=True))}</span>'
-            f'{_render_priority_badge(m.get("priority", "p1"))}'
-            f'<span class="proj-mini">{_e(m["project_name"])}</span>'
-            f'<button type="button" class="spec-btn" data-step-id="{_e(m["id"])}">{_e(t["details"])}</button>'
-            f'</div>'
-            f'<div class="side-txt">{_e(m.get("human_action") or m["text"])}</div>'
-            f'<div class="spec-slot" data-slot-for="{_e(m["id"])}"></div></div>'
-            for m in payload["milestones"]
-        )
-        if payload["milestones"]
-        else f'<div class="empty-note">{_e(t["no_milestones"])}</div>'
-    )
-
-    done_rows = (
-        "".join(
-            f'<div class="side-row">'
-            f'<div class="side-top">'
-            f'<span class="done-time">{_e(_fmt_ts(d["completed_at"], short=True))}</span>'
-            f'<span class="scope-tag sc-{_e(d["scope"])}">{_e(d["scope"])}</span>'
-            f'<span class="proj-mini">{_e(d["project_name"])}</span>'
-            f'<button type="button" class="spec-btn" data-step-id="{_e(d["id"])}">{_e(t["details"])}</button>'
-            f'</div>'
-            f'<div class="side-txt"><span class="st-ic st-done">✓</span> {_e(d["text"])}</div>'
-            + (f'<div class="side-ref mono">{_e(d["artifact_ref"])}</div>' if d.get("artifact_ref") else "")
-            + f'<div class="spec-slot" data-slot-for="{_e(d["id"])}"></div></div>'
-            for d in payload["recent_done"]
-        )
-        if payload["recent_done"]
-        else f'<div class="empty-note">{_e(t["no_done"])}</div>'
-    )
-
+    live_tip = f'{t["live_ok"]} · fp #{payload["fp"]} · {payload["generated_at_label"]}'
     return f"""
-<header class="masthead">
-  <div class="brand">
-    <span class="brand-mark">AB</span>
-    <div>
-      <h1>{_e(t["title"])}</h1>
-      <div class="brand-sub">{_e(t["subtitle"])}</div>
-    </div>
-    <span class="ro-pill">READ-ONLY</span>
+<header class="topbar">
+  <div class="tb-left">
+    <span class="brand">{_e(t["title"])}</span>
+    <nav class="seg" id="scope-tabs" aria-label="Scope">{tabs_html}</nav>
   </div>
-  <div class="live-meta">
-    <span id="live-dot" class="live-dot"></span>
-    <span id="live-status">fp #{_e(payload["fp"])}</span>
-    <span class="sep">·</span>
-    <span id="live-time">{_e(payload["generated_at_label"])}</span>
+  <div class="tb-right">
+    <span class="tb-date" id="tb-date">{_e(payload["today_pretty"])}</span>
+    <span id="live-dot" class="live-dot" title="{_e(live_tip)}" aria-label="{_e(t["live_ok"])}"></span>
   </div>
 </header>
-<nav class="tabs" id="scope-tabs">{tabs_html}</nav>
-<section class="kpi-strip" id="kpi-strip">{kpi_html}</section>
-<div id="attn-wrap">{attn_html}</div>
-<main class="workspace">
-  <section class="col-main">
-    <div class="sec-hd">{_e(t["projects_hd"])} <span>{_e(t["projects_sub"])}</span></div>
-    <div class="cards-grid" id="projects-grid">{projects_html}</div>
-  </section>
+<main class="layout">
+  <section class="col-main" id="projects-col">{projects_html}</section>
   <aside class="col-side">
-    <div class="panel">
-      <div class="panel-hd">{_e(t["milestones"])} <span>{len(payload["milestones"])}</span></div>
-      <div id="milestones-list">{ms_rows}</div>
-    </div>
-    <div class="panel">
-      <div class="panel-hd">{_e(t["recent_done"])} <span>{len(payload["recent_done"])}</span></div>
-      <div id="recent-done-list">{done_rows}</div>
-    </div>
+    <section class="card rail-card">
+      <div class="sec-hd"><span>{_e(t["needs_action"])}</span><span id="actions-cnt">{act_cnt}</span></div>
+      <div id="actions-body">{act_body}</div>
+    </section>
+    <section class="card rail-card">
+      <div class="sec-hd"><span>{_e(t["upcoming"])}</span></div>
+      <div id="milestones-body">{ms_body}</div>
+    </section>
+    <div id="recent-done-wrap">{done_section}</div>
   </aside>
 </main>
+<div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
+<aside class="drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-hidden="true">
+  <div class="drawer-hd">
+    <div class="drawer-hd-main">
+      <div class="drawer-crumb" id="drawer-crumb"></div>
+      <h2 class="drawer-title" id="drawer-title"></h2>
+    </div>
+    <button type="button" class="drawer-close" id="drawer-close" aria-label="{_e(t["close"])}">{_SVG_CLOSE}</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
 """
 
 
 _OBSERVER_CSS = """
 :root {
-  --bg: #f6f6f3; --card: #ffffff; --line: #dcdcd6; --line-strong: #181816;
-  --ink: #161614; --muted: #66665f; --subtle: #efefe9;
-  --red: #b42318; --red-bg: #fef2f2;
-  --blue: #1d4ed8; --blue-bg: #eff6ff;
-  --amber: #b45309; --amber-bg: #fffbeb;
-  --green: #15803d; --green-bg: #f0fdf4;
-  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  --sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+  --bg: #F6F5F2;
+  --surface: #FFFFFF;
+  --surface-hover: #F5F5F3;
+  --seg-bg: #ECEAE5;
+  --ink: #1D1D1F;
+  --ink-2: #636366;
+  --ink-3: #9A9AA0;
+  --line: rgba(29, 29, 31, 0.065);
+  --line-mid: rgba(29, 29, 31, 0.13);
+  --accent: #3A6A9B;
+  --accent-soft: rgba(58, 106, 155, 0.09);
+  --alert: #C94536;
+  --alert-soft: rgba(201, 69, 54, 0.09);
+  --backdrop: rgba(29, 29, 31, 0.18);
+  --sans: "PingFang SC", "SF Pro Text", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --mono: "SF Mono", ui-monospace, Menlo, monospace;
 }
-* { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
-.shell { max-width: 1440px; margin: 0 auto; padding: 18px 22px 42px; }
-.masthead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding-bottom: 14px; border-bottom: 2px solid var(--line-strong); }
-.brand { display: flex; align-items: center; gap: 12px; }
-.brand-mark { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 34px; background: var(--line-strong); color: #fff; font: 700 13px/1 var(--mono); letter-spacing: .04em; }
-.brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -.01em; }
-.brand-sub { font-size: 12px; color: var(--muted); }
-.ro-pill { font: 700 11px/1 var(--mono); padding: 4px 7px; border: 1.5px solid var(--line-strong); background: var(--subtle); letter-spacing: .05em; }
-.live-meta { display: flex; align-items: center; gap: 7px; font: 12px/1 var(--mono); color: var(--muted); }
-.live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); display: inline-block; }
-.live-dot.stale { background: var(--amber); }
-.tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 12px; }
-.tab { text-decoration: none; color: var(--ink); background: var(--card); border: 1px solid var(--line); padding: 6px 12px; font-size: 13px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
-.tab.active { background: var(--line-strong); color: #fff; border-color: var(--line-strong); }
-.tab .cnt { font: 600 11px/1 var(--mono); opacity: .75; }
-.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(112px, 1fr)); gap: 8px; margin-bottom: 14px; }
-.kpi { background: var(--card); border: 1px solid var(--line); padding: 10px 12px; }
-.kpi-v { font: 700 22px/1.1 var(--mono); }
-.kpi-l { font-size: 11px; color: var(--muted); margin-top: 3px; }
-.kpi.k-wh { border-left: 3px solid var(--red); background: var(--red-bg); }
-.kpi.k-act { border-left: 3px solid var(--blue); }
-.kpi.k-blk { border-left: 3px solid var(--red); }
-.kpi.k-rev { border-left: 3px solid var(--amber); }
-.kpi.k-lock { border-left: 3px solid #6b7280; }
-.kpi.k-done { border-left: 3px solid var(--green); }
-.quiet-banner { background: var(--card); border: 1px solid var(--line); padding: 10px 14px; color: var(--muted); font-size: 13px; margin-bottom: 14px; }
-.attn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 12px; margin-bottom: 16px; }
-.panel { background: var(--card); border: 1px solid var(--line); }
-.panel-wh { border-top: 3px solid var(--red); }
-.panel-inb { border-top: 3px solid var(--line-strong); }
-.panel-hd { display: flex; justify-content: space-between; align-items: center; padding: 9px 13px; border-bottom: 1px solid var(--line); font-weight: 700; font-size: 13px; background: #fbfbfa; }
-.panel-hd span { font: 600 12px/1 var(--mono); color: var(--muted); }
-.attn-row, .side-row { padding: 9px 13px; border-bottom: 1px solid #ecece7; }
-.attn-row:last-child, .side-row:last-child { border-bottom: none; }
-.attn-top, .side-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 4px; font-size: 12px; }
-.attn-title { font-weight: 600; font-size: 14px; word-break: break-word; }
-.attn-sub, .side-ref { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-word; }
-.workspace { display: grid; grid-template-columns: minmax(0, 2.15fr) minmax(290px, 1fr); gap: 16px; align-items: start; }
-@media (max-width: 960px) { .workspace { grid-template-columns: 1fr; } }
-.sec-hd { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-weight: 700; font-size: 13px; }
-.sec-hd span { font-weight: 400; font-size: 12px; color: var(--muted); }
-.cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; }
-@media (max-width: 520px) { .cards-grid { grid-template-columns: 1fr; } }
-.card { background: var(--card); border: 1px solid var(--line); display: flex; flex-direction: column; }
-.card-hd { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; padding: 10px 13px; border-bottom: 1px solid var(--line); background: #fbfbfa; }
-.card-title-wrap { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.proj-idx { font: 700 11px/1 var(--mono); background: var(--line-strong); color: #fff; padding: 3px 5px; }
-.card-title { margin: 0; font-size: 15px; font-weight: 700; }
-.card-badges { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-.done-cnt { font: 600 11px/1 var(--mono); color: var(--muted); }
-.proj-st { font-size: 11px; font-weight: 700; padding: 2px 7px; border: 1px solid var(--line); }
-.ps-wh { background: var(--red); color: #fff; border-color: var(--red); }
-.ps-blk { background: var(--red-bg); color: var(--red); border-color: #f4b7b2; }
-.ps-act { background: var(--blue-bg); color: var(--blue); border-color: #bfdbfe; }
-.ps-rev { background: var(--amber-bg); color: var(--amber); border-color: #fde68a; }
-.ps-pln { background: var(--subtle); color: var(--muted); }
-.ps-done { background: var(--green-bg); color: var(--green); border-color: #bbf7d0; }
-.scope-tag { font: 600 10px/1 var(--mono); padding: 2px 5px; border: 1px solid var(--line); text-transform: uppercase; }
-.sc-work { background: #f3f4f6; color: #111827; }
-.sc-research, .sc-quant { background: #eef2ff; color: #3730a3; border-color: #c7d2fe; }
-.sc-personal { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }
-.track-tag, .proj-mini, .meta-dim { font-size: 11px; color: var(--muted); }
-.to-pill { font: 600 11px/1 var(--mono); padding: 2px 6px; background: var(--subtle); border: 1px solid var(--line); }
-.to-pill.to-human { background: var(--line-strong); color: #fff; border-color: var(--line-strong); }
-.badge { font: 700 10px/1 var(--mono); padding: 2px 5px; border-radius: 2px; }
-.b-p0 { background: var(--line-strong); color: #fff; }
-.b-p2 { background: var(--subtle); color: var(--muted); border: 1px solid var(--line); }
-.b-l1 { background: var(--blue-bg); color: var(--blue); border: 1px solid #bfdbfe; }
-.b-l2 { background: var(--amber-bg); color: var(--amber); border: 1px solid #fde68a; }
-.age-pill { font: 600 10.5px/1 var(--mono); padding: 2px 5px; color: var(--muted); background: var(--subtle); border: 1px solid var(--line); flex-shrink: 0; }
-.age-pill.stale { color: var(--amber); background: var(--amber-bg); border-color: #fde68a; }
-.step-list { list-style: none; margin: 0; padding: 0; }
-.step-item { padding: 9px 13px; border-bottom: 1px solid #efefe9; }
-.step-item:last-child { border-bottom: none; }
-.step-item.is-unready { background: #fafaf7; }
-.step-line { display: flex; align-items: baseline; gap: 6px; }
-.st-ic { font: 700 13px/1 var(--mono); width: 15px; text-align: center; flex-shrink: 0; }
-.st-wh { color: var(--red); }
-.st-act { color: var(--blue); }
-.st-blk { color: var(--red); }
-.st-rev, .st-wt { color: var(--amber); }
-.st-pln { color: var(--muted); }
-.st-done { color: var(--green); }
-.step-text { flex: 1; font-size: 13.5px; word-break: break-word; }
-.step-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 3px 0 0 21px; font-size: 11.5px; color: var(--muted); }
-.dep-lock { font: 600 11px/1.2 var(--mono); color: var(--amber); background: var(--amber-bg); border: 1px solid #fde68a; padding: 1px 6px; }
-.dep-ok { font: 600 11px/1.2 var(--mono); color: var(--green); }
-.spec-btn, .copy-btn { background: var(--subtle); color: var(--ink); border: 1px solid var(--line); padding: 1px 7px; font: 600 11px/1.4 var(--mono); cursor: pointer; flex-shrink: 0; }
-.spec-btn { margin-left: auto; }
-.copy-btn { margin-left: auto; }
-.copy-btn + .spec-btn { margin-left: 0; }
-.spec-btn:hover, .copy-btn:hover { background: var(--line-strong); color: #fff; border-color: var(--line-strong); }
-.spec-box { margin-top: 7px; padding: 9px 11px; background: #fafaf7; border: 1px solid var(--line); font-size: 12px; }
-.spec-kv { display: flex; flex-wrap: wrap; gap: 10px; color: var(--muted); font-family: var(--mono); font-size: 11px; margin-bottom: 6px; }
-.spec-pre { margin: 0; white-space: pre-wrap; word-break: break-word; font: 12px/1.5 var(--mono); color: var(--ink); max-height: 360px; overflow: auto; }
-.col-side { display: flex; flex-direction: column; gap: 12px; }
-.date-tag, .done-time { font: 600 11px/1 var(--mono); background: var(--subtle); padding: 2px 6px; border: 1px solid var(--line); }
-.side-txt { font-size: 13px; word-break: break-word; }
-.empty-note { padding: 14px 13px; font-size: 12.5px; color: var(--muted); }
-.mono { font-family: var(--mono); }
+
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--bg); color: var(--ink); }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 15px;
+  font-weight: 400;
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+.shell {
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 28px 36px 64px;
+}
+
+/* ── Topbar (soft, airy, zero harsh heavy line) ── */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 26px;
+}
+.tb-left {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  min-width: 0;
+}
+.brand {
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--seg-bg);
+  border-radius: 10px;
+}
+.seg-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 14px;
+  border-radius: 8px;
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-2);
+  transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+  white-space: nowrap;
+}
+.seg-tab:hover { color: var(--ink); }
+.seg-tab.active {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.seg-cnt {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+.seg-tab.active .seg-cnt { color: var(--ink-2); }
+
+.tb-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.tb-date {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.65;
+  display: inline-block;
+}
+.live-dot.stale { background: var(--alert); opacity: 0.85; }
+
+/* ── Main 2-column soft card layout ── */
+.layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.68fr) minmax(320px, 1fr);
+  gap: 22px;
+  align-items: start;
+}
+.col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.col-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.025);
+}
+
+/* ── Left: Soft Project Cards ── */
+.p-card { padding: 22px 26px 18px; }
+.p-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.p-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
+}
+.p-name {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.p-scope {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.p-status {
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 3px 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.p-status.is-alert { color: var(--alert); background: var(--alert-soft); }
+.p-status.is-accent { color: var(--accent); background: var(--accent-soft); }
+.p-status.is-muted { color: var(--ink-3); padding: 3px 0; }
+
+.p-goal {
+  margin: 5px 0 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+
+/* ── Steps: Single quiet 7px dot, generous breathing room ── */
+.s-list {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.s-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  margin: 0 -12px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+  outline: none;
+}
+.s-row:hover, .s-row:focus-visible { background: var(--surface-hover); }
+
+.s-dot-wrap {
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.st-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.st-dot.is-alert { background: var(--alert); }
+.st-dot.is-accent { background: var(--accent); }
+.st-dot.is-ink { background: var(--ink-2); }
+.st-dot.is-ring { background: transparent; border: 1.5px solid #C5C5CA; }
+.st-dot.is-ring.is-muted { border-color: #DCDCE0; }
+.st-dot.is-done {
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #B4B4BA;
+}
+.ic-chk { width: 14px; height: 14px; display: block; }
+
+.s-txt {
+  flex: 1;
+  min-width: 0;
+  font-size: 15.5px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.s-waiting_human .s-txt { font-weight: 500; }
+.s-row.is-unready .s-txt { color: var(--ink-2); }
+.s-done .s-txt { color: var(--ink-3); }
+
+.s-hint {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ink-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.s-hint.is-alert { color: var(--alert); font-weight: 500; }
+
+.s-more {
+  font-size: 13px;
+  color: var(--ink-3);
+  padding: 6px 0 0 28px;
+}
+
+/* ── Right Side Cards ── */
+.rail-card { padding: 20px 24px; }
+.sec-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 12px;
+}
+.sec-cnt {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
+
+.a-list, .m-list, .d-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.a-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  padding: 11px 10px;
+  margin: 0 -10px;
+  border-radius: 9px;
+  transition: background-color 0.14s ease;
+  outline: none;
+}
+.a-row + .a-row { border-top: 1px solid var(--line); border-top-left-radius: 0; border-top-right-radius: 0; }
+.a-row[data-step-id] { cursor: pointer; }
+.a-row:hover, .a-row:focus-visible { background: var(--surface-hover); border-radius: 9px; }
+.a-row .s-dot-wrap { margin-top: 4px; }
+.a-body { flex: 1; min-width: 0; }
+.a-txt {
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--ink);
+  word-break: break-word;
+}
+.a-sub {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.copy-pill {
+  appearance: none;
+  background: var(--surface);
+  color: var(--ink-2);
+  border: 1px solid var(--line-mid);
+  border-radius: 7px;
+  padding: 3px 10px;
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+.a-row:hover .copy-pill, .a-row:focus-within .copy-pill, .copy-pill:focus-visible { opacity: 1; }
+.copy-pill:hover { color: var(--ink); }
+
+.m-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  margin: 0 -10px;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+  outline: none;
+}
+.m-row:hover, .m-row:focus-visible { background: var(--surface-hover); }
+.m-date {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--ink-3);
+}
+.m-txt {
+  font-size: 14.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.m-cd {
+  font-size: 13px;
+  color: var(--ink-3);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.m-cd.is-alert { color: var(--alert); font-weight: 500; }
+
+#recent-done-wrap:empty { display: none; }
+.d-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  margin: 0 -10px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.d-row:hover { background: var(--surface-hover); }
+.d-txt {
+  font-size: 14px;
+  color: var(--ink-2);
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.soft-empty { font-size: 14px; color: var(--ink-3); padding: 6px 0; }
+
+/* ── Soft Slide-Out Detail Drawer ── */
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+  z-index: 40;
+}
+.drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+.drawer-backdrop.no-anim, .drawer.no-anim { transition: none; }
+
+.drawer {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  bottom: 12px;
+  width: 448px;
+  max-width: calc(100vw - 24px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.10);
+  display: flex;
+  flex-direction: column;
+  transform: translateX(calc(100% + 24px));
+  transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+  z-index: 50;
+}
+.drawer.open { transform: translateX(0); }
+
+.drawer-hd {
+  padding: 24px 26px 18px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+.drawer-hd-main { min-width: 0; flex: 1; }
+.drawer-crumb {
+  font-size: 13px;
+  color: var(--ink-3);
+  margin-bottom: 5px;
+}
+.drawer-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  word-break: break-word;
+}
+.drawer-close {
+  appearance: none;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  color: var(--ink-3);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.drawer-close:hover { color: var(--ink); background: var(--surface-hover); }
+
+.drawer-body {
+  padding: 20px 26px 32px;
+  overflow-y: auto;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.dr-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.dr-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+}
+.dr-state.is-alert { color: var(--alert); }
+.dr-state.is-accent { color: var(--accent); }
+
+.dr-copy-btn {
+  appearance: none;
+  background: var(--bg);
+  color: var(--ink);
+  border: 1px solid var(--line-mid);
+  border-radius: 8px;
+  padding: 6px 14px;
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.dr-copy-btn:hover { background: var(--seg-bg); }
+
+.dr-action-box {
+  padding: 13px 16px;
+  background: var(--alert-soft);
+  border-radius: 10px;
+}
+.dr-action-lbl { font-size: 12px; font-weight: 600; color: var(--alert); margin-bottom: 3px; }
+.dr-action-txt { font-size: 15.5px; font-weight: 500; color: var(--ink); }
+
+.dr-meta {
+  display: grid;
+  grid-template-columns: 88px minmax(0, 1fr);
+  row-gap: 10px;
+  column-gap: 12px;
+  padding: 16px 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-size: 13.5px;
+  margin: 0;
+}
+.dr-k { color: var(--ink-3); margin: 0; }
+.dr-v {
+  color: var(--ink);
+  word-break: break-all;
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.dr-v.is-mono { font-family: var(--mono); font-size: 13px; }
+
+.dr-sec-hd {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+  margin-bottom: 9px;
+}
+.dr-dep-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dr-dep-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  background: var(--bg);
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.dr-dep-item:hover { background: var(--seg-bg); }
+.dr-dep-left { display: flex; align-items: center; gap: 9px; min-width: 0; flex: 1; }
+.dr-dep-name { font-size: 14px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dr-dep-st { font-size: 12.5px; color: var(--ink-3); white-space: nowrap; flex-shrink: 0; }
+.dr-dep-st.is-unmet { color: var(--alert); font-weight: 500; }
+
+.dr-spec-pre {
+  margin: 0;
+  padding: 15px 17px;
+  background: var(--bg);
+  border-radius: 10px;
+  font-family: var(--sans);
+  font-size: 14.5px;
+  line-height: 1.7;
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.dr-spec-pre.is-empty { color: var(--ink-3); }
+
+@media (max-width: 920px) {
+  .shell { padding: 18px 18px 44px; }
+  .topbar { flex-wrap: wrap; gap: 12px; }
+  .layout { grid-template-columns: 1fr; }
+  .copy-pill { opacity: 1; }
+}
 """
 
-_OBSERVER_JS = """
+_OBSERVER_JS = r"""
 (() => {
   const root = document.body;
   let currentScope = root.dataset.scope || "all";
   let currentFp = root.dataset.fp || "";
   const locale = root.dataset.locale || "en";
   const isZh = locale === "zh";
-  const specCache = new Map();
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const detailCache = new Map();
+  const urlParams = new URLSearchParams(window.location.search);
 
-  const STATE_META = {
-    waiting_human: ["!", isZh ? "待拍板" : "Needs Human", "st-wh"],
-    active: ["▶", isZh ? "进行中" : "Active", "st-act"],
-    needs_review: ["◎", isZh ? "待验证" : "In Review", "st-rev"],
-    blocked: ["⏸", isZh ? "已阻塞" : "Blocked", "st-blk"],
-    waiting_time: ["◷", isZh ? "挂起待唤醒" : "Scheduled", "st-wt"],
-    planned: ["→", isZh ? "计划中" : "Planned", "st-pln"],
-    done: ["✓", isZh ? "已完成" : "Done", "st-done"],
-    cancelled: ["×", isZh ? "已取消" : "Cancelled", "st-can"],
+  const TXT = isZh ? {
+    noProjects: "这里暂时没有进行中的事项",
+    noSteps: "目前都处理完了",
+    waitPrefix: "等 ",
+    depWaiting: "待前置",
+    moreSteps: (n) => `还有 ${n} 项`,
+    noMilestones: "近期没有截止日程",
+    noActions: "暂时没有需要你拍板的事",
+    recentDone: "今天已完成",
+    copy: "复制",
+    copyCtx: "复制详情",
+    copied: "已复制",
+    copyFail: "失败",
+    liveOk: "实时同步",
+    loading: "加载中…",
+    noSpec: "暂无补充说明。",
+    depsHd: "前置事项",
+    specHd: "详细说明",
+    humanActionHd: "需要你处理",
+    kId: "编号",
+    kPrio: "优先级",
+    kReview: "复核要求",
+    kOwner: "负责方",
+    kDue: "截止时间",
+    kWake: "提醒时间",
+    kRef: "相关链接",
+    kUpdated: "更新时间",
+    tiers: { l0: "常规", l1: "快速复核 (L1)", l2: "独立红队复核 (L2)" },
+    states: {
+      waiting_human: "待你处理", active: "进行中", needs_review: "待复核",
+      blocked: "受阻", waiting_time: "待提醒", planned: "待安排",
+      done: "已完成", cancelled: "已取消",
+    },
+    scopes: { all: "全部", work: "工作", research: "研究", personal: "生活", quant: "量化" },
+  } : {
+    noProjects: "Nothing active in this view",
+    noSteps: "All clear",
+    waitPrefix: "After ",
+    depWaiting: "Waiting",
+    moreSteps: (n) => `+${n} more`,
+    noMilestones: "No upcoming dates",
+    noActions: "Nothing waiting on you",
+    recentDone: "Done Today",
+    copy: "Copy",
+    copyCtx: "Copy Context",
+    copied: "Copied",
+    copyFail: "Failed",
+    liveOk: "Synced",
+    loading: "Loading…",
+    noSpec: "No extra notes.",
+    depsHd: "Waiting on",
+    specHd: "Notes",
+    humanActionHd: "Needs Your Attention",
+    kId: "ID",
+    kPrio: "Priority",
+    kReview: "Review",
+    kOwner: "Owner",
+    kDue: "Due",
+    kWake: "Remind",
+    kRef: "Reference",
+    kUpdated: "Updated",
+    tiers: { l0: "Standard", l1: "Fast diff review (L1)", l2: "Independent audit (L2)" },
+    states: {
+      waiting_human: "Needs You", active: "In Progress", needs_review: "In Review",
+      blocked: "Blocked", waiting_time: "Scheduled", planned: "Up Next",
+      done: "Done", cancelled: "Cancelled",
+    },
+    scopes: { all: "All", work: "Work", research: "Research", personal: "Life", quant: "Quant" },
   };
-  const PROJ_STATUS_CLASS = {
-    waiting_human: "ps-wh", blocked: "ps-blk", active: "ps-act",
-    review: "ps-rev", planned: "ps-pln", done: "ps-done", archived: "ps-done",
-  };
-  const SCOPE_LABELS = isZh
-    ? { all: "全部", work: "工作 work", research: "研究 research", personal: "个人 personal", quant: "量化 quant" }
-    : { all: "All", work: "work", research: "research", personal: "personal", quant: "quant" };
 
   function el(tag, cls, text) {
     const node = document.createElement(tag);
@@ -757,299 +1379,370 @@ _OBSERVER_JS = """
     return node;
   }
 
-  function prioBadge(prio) {
-    const p = String(prio || "p1").toLowerCase();
-    if (p === "p0") return el("span", "badge b-p0", "P0");
-    if (p === "p2") return el("span", "badge b-p2", "P2");
-    return null;
+  function svgEl(tag, attrs) {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    return n;
   }
 
-  function reviewTierBadge(tier) {
-    const rt = String(tier || "l0").toLowerCase();
-    if (rt === "l2") { const b = el("span", "badge b-l2", "L2"); b.title = "L2 cold-start deep red-team"; return b; }
-    if (rt === "l1") { const b = el("span", "badge b-l1", "L1"); b.title = "L1 fast diff review"; return b; }
-    return null;
+  function shortText(s, maxLen) {
+    const clean = String(s || "").replace(/\s+/g, " ").trim();
+    return clean.length <= maxLen ? clean : clean.slice(0, maxLen - 1) + "…";
   }
 
-  function fmtShort(iso) {
-    if (!iso) return "";
-    const s = String(iso).trim();
-    return s.length === 10 ? s.slice(5) : s.slice(5, 16).replace("T", " ") + "Z";
+  function makeDot(state, isReady) {
+    if (state === "done") {
+      const wrap = el("span", "st-dot is-done");
+      const svg = svgEl("svg", { class: "ic-chk", viewBox: "0 0 14 14", "aria-hidden": "true" });
+      svg.append(svgEl("path", { d: "M3.2 7.4 L5.8 10.0 L11.0 4.4", fill: "none", stroke: "currentColor", "stroke-width": 1.6, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+      wrap.append(svg);
+      return wrap;
+    }
+    if (state === "waiting_human" || state === "blocked") return el("span", "st-dot is-alert");
+    if (state === "active") return el("span", "st-dot is-accent");
+    if (state === "needs_review") return el("span", "st-dot is-ink");
+    return el("span", isReady === false ? "st-dot is-ring is-muted" : "st-dot is-ring");
   }
 
   async function fetchStepDetail(stepId) {
-    const cacheKey = `${stepId}:${currentFp}`;
-    let data = specCache.get(cacheKey);
+    const key = `${stepId}:${currentFp}`;
+    let data = detailCache.get(key);
     if (!data) {
-      const res = await fetch(`/api/step?id=${encodeURIComponent(stepId)}`, { cache: "no-store" });
+      const res = await fetch(`/api/step?id=${encodeURIComponent(stepId)}&locale=${encodeURIComponent(locale)}`, { cache: "no-store" });
       data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      specCache.set(cacheKey, data);
+      detailCache.set(key, data);
     }
     return data;
   }
 
-  function renderSpecBox(slot, data) {
-    slot.replaceChildren();
-    const box = el("div", "spec-box");
-    const step = data.step || {};
-    const kv = el("div", "spec-kv");
-    const pairs = [
-      ["id", step.id],
-      ["state", step.state],
-      ["priority", step.priority || "p1"],
-      step.review_tier && step.review_tier !== "l0" ? ["review_tier", String(step.review_tier).toUpperCase()] : null,
-      step.owner ? ["owner", step.owner] : null,
-      step.due_date ? ["due", step.due_date] : null,
-      step.wake_at ? ["wake", fmtShort(step.wake_at)] : null,
-      step.artifact_ref ? ["ref", step.artifact_ref] : null,
-      (step.depends_on && step.depends_on.length) ? ["depends_on", step.depends_on.join(",")] : null,
-      (step.unmet_dep_details && step.unmet_dep_details.length)
-        ? ["unmet", step.unmet_dep_details.map((d) => `${d.id}(${d.state})`).join(",")]
-        : null,
-    ].filter(Boolean);
-    for (const [k, v] of pairs) kv.append(el("span", "", `${k}=${v}`));
-    box.append(kv);
-    box.append(el("pre", "spec-pre", (step.spec && String(step.spec).trim()) ? step.spec : "(no spec)"));
-    slot.append(box);
-  }
-
-  async function toggleSpec(stepId, btn) {
-    const slot = btn.closest(".attn-row, .step-item, .side-row")?.querySelector(".spec-slot");
-    if (!slot) return;
-    if (slot.childElementCount > 0) { slot.replaceChildren(); return; }
-    slot.replaceChildren(el("div", "spec-box", isZh ? "只读加载中..." : "Loading (read-only)..."));
+  async function copyText(str, btn) {
+    const orig = btn.textContent;
     try {
-      renderSpecBox(slot, await fetchStepDetail(stepId));
-    } catch (err) {
-      slot.replaceChildren(el("div", "spec-box", `Error: ${err.message || err}`));
+      if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(str);
+      btn.textContent = TXT.copied;
+      setTimeout(() => { btn.textContent = orig; }, 1500);
+    } catch {
+      btn.textContent = TXT.copyFail;
+      setTimeout(() => { btn.textContent = orig; }, 1500);
     }
   }
 
   async function copyStepContext(stepId, btn) {
-    const orig = btn.textContent;
     try {
       const data = await fetchStepDetail(stepId);
       const s = data.step || {};
       const p = data.project || {};
-      const lines = [
-        `[agentbus] ${p.name || s.project_id || ""} (${p.id || s.project_id || ""}, ${p.scope || ""})`,
-        `step_id: ${s.id} | state: ${s.state} | priority: ${s.priority || "p1"} | review_tier: ${s.review_tier || "l0"}`,
+      const md = [
+        `[agentbus] ${p.name || s.project_id || ""} (${p.scope || ""})`,
+        `step_id: ${s.id} | state: ${s.state} | priority: ${s.priority || "p1"}`,
         `action: ${s.human_action || s.text || ""}`,
-        s.human_action && s.human_action !== s.text ? `title: ${s.text}` : null,
+        s.owner ? `owner: ${s.owner}` : null,
         s.artifact_ref ? `artifact_ref: ${s.artifact_ref}` : null,
         s.spec ? `--- spec ---\n${s.spec}` : null,
       ].filter(Boolean).join("\n");
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(lines);
-      }
-      btn.textContent = isZh ? "已复制" : "Copied";
-      setTimeout(() => { btn.textContent = orig; }, 1600);
+      await copyText(md, btn);
     } catch {
-      btn.textContent = isZh ? "复制失败" : "Copy failed";
-      setTimeout(() => { btn.textContent = orig; }, 1600);
+      const orig = btn.textContent;
+      btn.textContent = TXT.copyFail;
+      setTimeout(() => { btn.textContent = orig; }, 1500);
     }
   }
 
-  function makeSpecBtn(stepId, label) {
-    const b = el("button", "spec-btn", label || (isZh ? "详情" : "Details"));
-    b.type = "button";
-    b.dataset.stepId = stepId;
-    return b;
+  const drawer = document.getElementById("detail-drawer");
+  const backdrop = document.getElementById("drawer-backdrop");
+  const drawerCrumb = document.getElementById("drawer-crumb");
+  const drawerTitle = document.getElementById("drawer-title");
+  const drawerBody = document.getElementById("drawer-body");
+
+  function closeDrawer() {
+    drawer.classList.remove("open", "no-anim");
+    backdrop.classList.remove("open", "no-anim");
+    drawer.setAttribute("aria-hidden", "true");
+    backdrop.setAttribute("aria-hidden", "true");
   }
 
-  function makeCopyBtn(stepId) {
-    const b = el("button", "copy-btn", isZh ? "复制上下文" : "Copy Context");
-    b.type = "button";
-    b.dataset.copyStepId = stepId;
-    return b;
+  async function openDrawer(stepId, instant) {
+    drawerCrumb.textContent = "";
+    drawerTitle.textContent = "";
+    drawerBody.replaceChildren(el("div", "soft-empty", TXT.loading));
+    drawer.classList.toggle("no-anim", Boolean(instant));
+    backdrop.classList.toggle("no-anim", Boolean(instant));
+    drawer.classList.add("open");
+    backdrop.classList.add("open");
+    drawer.setAttribute("aria-hidden", "false");
+    backdrop.setAttribute("aria-hidden", "false");
+    try {
+      const data = await fetchStepDetail(stepId);
+      const s = data.step || {};
+      const p = data.project || {};
+      const crumbParts = [p.name || s.project_id || ""];
+      if (p.scope) crumbParts.push(TXT.scopes[p.scope] || p.scope);
+      drawerCrumb.textContent = crumbParts.filter(Boolean).join(" · ");
+      drawerTitle.textContent = s.text || s.id || "";
+
+      drawerBody.replaceChildren();
+      const bar = el("div", "dr-bar");
+      const tone = (s.state === "waiting_human" || s.state === "blocked") ? " is-alert"
+        : s.state === "active" ? " is-accent" : "";
+      const stWrap = el("span", `dr-state${tone}`);
+      stWrap.append(makeDot(s.state, s.is_ready), document.createTextNode(TXT.states[s.state] || s.state || ""));
+      const copyBtn = el("button", "dr-copy-btn", TXT.copyCtx);
+      copyBtn.type = "button";
+      copyBtn.addEventListener("click", () => copyStepContext(s.id, copyBtn));
+      bar.append(stWrap, copyBtn);
+      drawerBody.append(bar);
+
+      if (s.state === "waiting_human" && s.human_action) {
+        const ab = el("div", "dr-action-box");
+        ab.append(el("div", "dr-action-lbl", TXT.humanActionHd), el("div", "dr-action-txt", s.human_action));
+        drawerBody.append(ab);
+      }
+
+      const meta = el("dl", "dr-meta");
+      const tierKey = String(s.review_tier || "l0").toLowerCase();
+      const rows = [
+        [TXT.kId, s.id, true],
+        [TXT.kPrio, String(s.priority || "p1").toUpperCase(), true],
+        tierKey !== "l0" ? [TXT.kReview, TXT.tiers[tierKey] || tierKey.toUpperCase(), false] : null,
+        s.owner ? [TXT.kOwner, s.owner, true] : null,
+        s.due_date ? [TXT.kDue, s.due_date, true] : null,
+        s.wake_at ? [TXT.kWake, String(s.wake_at).slice(0, 16).replace("T", " "), true] : null,
+        s.artifact_ref ? [TXT.kRef, s.artifact_ref, true] : null,
+        s.updated_at ? [TXT.kUpdated, String(s.updated_at).slice(0, 16).replace("T", " ") + "Z", true] : null,
+      ].filter(Boolean);
+      for (const [k, v, isMono] of rows) {
+        meta.append(el("dt", "dr-k", k), el("dd", isMono ? "dr-v is-mono" : "dr-v", v));
+      }
+      drawerBody.append(meta);
+
+      const depSteps = Array.isArray(data.dep_steps) ? data.dep_steps : [];
+      if (depSteps.length > 0) {
+        const depSec = el("div");
+        depSec.append(el("div", "dr-sec-hd", TXT.depsHd));
+        const ul = el("ul", "dr-dep-list");
+        for (const d of depSteps) {
+          const li = el("li", "dr-dep-item");
+          li.dataset.stepId = d.id;
+          const left = el("span", "dr-dep-left");
+          left.append(makeDot(d.state || "planned", true), el("span", "dr-dep-name", d.text || d.id));
+          li.append(left, el("span", `dr-dep-st${d.met ? "" : " is-unmet"}`, TXT.states[d.state] || d.state));
+          ul.append(li);
+        }
+        depSec.append(ul);
+        drawerBody.append(depSec);
+      }
+
+      const specSec = el("div");
+      specSec.append(el("div", "dr-sec-hd", TXT.specHd));
+      const hasSpec = Boolean(s.spec && String(s.spec).trim());
+      specSec.append(el("pre", `dr-spec-pre${hasSpec ? "" : " is-empty"}`, hasSpec ? s.spec : TXT.noSpec));
+      drawerBody.append(specSec);
+    } catch (err) {
+      drawerBody.replaceChildren(el("div", "soft-empty", `Error: ${err.message || err}`));
+    }
   }
 
   function renderAll(data) {
     currentFp = data.fp || "";
     currentScope = data.scope || "all";
-    document.getElementById("live-status").textContent = `fp #${currentFp}`;
-    document.getElementById("live-time").textContent = data.generated_at_label || "";
+
+    const dot = document.getElementById("live-dot");
+    if (dot) dot.title = `${TXT.liveOk} · fp #${currentFp} · ${data.generated_at_label || ""}`;
+    const tbDate = document.getElementById("tb-date");
+    if (tbDate && data.today_pretty) tbDate.textContent = data.today_pretty;
 
     const tabsEl = document.getElementById("scope-tabs");
     tabsEl.replaceChildren();
     const scCounts = data.scope_counts || {};
-    const visibleScopes = ["all", "work", "research", "personal"].concat((scCounts.quant || 0) > 0 ? ["quant"] : []);
+    const visibleScopes = ["work", "personal", "all"];
+    for (const sc of ["research", "quant"]) {
+      if ((scCounts[sc] || 0) > 0 || currentScope === sc) visibleScopes.splice(visibleScopes.length - 1, 0, sc);
+    }
     for (const sc of visibleScopes) {
-      const a = el("a", `tab${currentScope === sc ? " active" : ""}`);
-      a.href = sc === "all" ? "/" : `/?scope=${sc}`;
+      const a = el("a", `seg-tab${currentScope === sc ? " active" : ""}`);
+      a.href = sc === "all" ? "/" : `/?scope=${encodeURIComponent(sc)}`;
       a.dataset.scope = sc;
-      a.append(document.createTextNode(`${SCOPE_LABELS[sc] || sc} `), el("span", "cnt", scCounts[sc] ?? 0));
+      a.append(document.createTextNode(TXT.scopes[sc] || sc), el("span", "seg-cnt", Number(scCounts[sc] || 0)));
       tabsEl.append(a);
     }
 
-    const c = data.counts || {};
-    const kLabels = isZh
-      ? ["待拍板", "进行中", "已阻塞", "待验证", "待前置", "未关 Inbox", "24h 完工"]
-      : ["Needs Human", "Active", "Blocked", "In Review", "Dep-Locked", "Open Inbox", "Done 24h"];
-    const kpis = [
-      [kLabels[0], c.waiting_human || 0, c.waiting_human ? "k-wh" : ""],
-      [kLabels[1], c.active || 0, c.active ? "k-act" : ""],
-      [kLabels[2], c.blocked || 0, c.blocked ? "k-blk" : ""],
-      [kLabels[3], c.needs_review || 0, c.needs_review ? "k-rev" : ""],
-      [kLabels[4], c.unready || 0, c.unready ? "k-lock" : ""],
-      [kLabels[5], c.inbox_open || 0, c.inbox_open ? "k-inb" : ""],
-      [kLabels[6], c.recent_done_24h || 0, c.recent_done_24h ? "k-done" : ""],
-    ];
-    const kpiStrip = document.getElementById("kpi-strip");
-    kpiStrip.replaceChildren();
-    for (const [label, val, cls] of kpis) {
-      const box = el("div", `kpi ${cls}`.trim());
-      box.append(el("div", "kpi-v", val), el("div", "kpi-l", label));
-      kpiStrip.append(box);
+    const projects = data.projects || [];
+    const nameMap = new Map();
+    projects.forEach((p) => nameMap.set(p.id, p.name));
+    const doneByPid = new Map();
+    for (const d of (data.recent_done || [])) {
+      if (!doneByPid.has(d.project_id)) doneByPid.set(d.project_id, []);
+      doneByPid.get(d.project_id).push(d);
     }
 
-    const attnWrap = document.getElementById("attn-wrap");
-    attnWrap.replaceChildren();
-    const wh = data.waiting_human || [];
-    const inb = data.inbox || [];
-    if (!wh.length && !inb.length) {
-      attnWrap.append(el("section", "quiet-banner", isZh ? "当前作用域无待拍板步骤，也无未关闭交接单。" : "No waiting_human decisions or open inbox items in this scope."));
+    const pCol = document.getElementById("projects-col");
+    pCol.replaceChildren();
+    if (!projects.length) {
+      pCol.append(el("div", "card soft-empty", TXT.noProjects));
     } else {
-      const grid = el("section", "attn-grid");
-      const pWh = el("div", "panel panel-wh");
-      const hdWh = el("div", "panel-hd", isZh ? "待拍板 " : "Needs Human ");
-      hdWh.append(el("span", "", wh.length));
-      pWh.append(hdWh);
-      if (!wh.length) pWh.append(el("div", "empty-note", isZh ? "无待拍板项" : "No items waiting on human"));
-      for (const w of wh) {
-        const row = el("div", "attn-row");
-        const top = el("div", "attn-top");
-        const pb = prioBadge(w.priority); if (pb) top.append(pb);
-        const rb = reviewTierBadge(w.review_tier); if (rb) top.append(rb);
-        top.append(el("span", `scope-tag sc-${w.scope}`, w.scope), el("span", "proj-mini", w.project_name));
-        if (w.age_label) top.append(el("span", "age-pill", w.age_label));
-        top.append(makeCopyBtn(w.id), makeSpecBtn(w.id));
-        row.append(top, el("div", "attn-title", w.display_action));
-        if (w.human_action && w.human_action !== w.text) row.append(el("div", "attn-sub", w.text));
-        row.append(el("div", "spec-slot"));
-        pWh.append(row);
-      }
+      for (const p of projects) {
+        const card = el("article", "card p-card");
+        const hd = el("div", "p-head");
+        const tw = el("div", "p-title-wrap");
+        tw.append(el("h2", "p-name", p.name));
+        if (currentScope === "all" && p.scope) tw.append(el("span", "p-scope", TXT.scopes[p.scope] || p.scope));
+        const stTone = (p.status === "waiting_human" || p.status === "blocked") ? "is-alert" : p.status === "active" ? "is-accent" : "is-muted";
+        hd.append(tw, el("span", `p-status ${stTone}`, p.status_label || p.status));
+        card.append(hd);
 
-      const pInb = el("div", "panel panel-inb");
-      const hdInb = el("div", "panel-hd", isZh ? "未关 Inbox " : "Open Inbox ");
-      hdInb.append(el("span", "", inb.length));
-      pInb.append(hdInb);
-      if (!inb.length) pInb.append(el("div", "empty-note", isZh ? "无未关交接单" : "No open inbox items"));
-      for (const x of inb) {
-        const row = el("div", "attn-row");
-        const top = el("div", "attn-top");
-        const pb = prioBadge(x.priority); if (pb) top.append(pb);
-        top.append(
-          el("span", `to-pill${x.to_agent === "human" ? " to-human" : ""}`, `→ ${x.to_agent}`),
-          el("span", `scope-tag sc-${x.scope}`, x.scope),
-          el("span", "meta-dim", `${x.kind} · ${x.status} · ${x.id}`)
-        );
-        row.append(top, el("div", "attn-title", x.text));
-        if (x.artifact_ref) row.append(el("div", "attn-sub mono", x.artifact_ref));
-        pInb.append(row);
-      }
-      grid.append(pWh, pInb);
-      attnWrap.append(grid);
-    }
+        if (p.goal && String(p.goal).trim()) card.append(el("p", "p-goal", String(p.goal).trim()));
 
-    const pGrid = document.getElementById("projects-grid");
-    pGrid.replaceChildren();
-    const projs = data.projects || [];
-    if (!projs.length) pGrid.append(el("div", "panel empty-note", isZh ? "该作用域下暂无活跃项目" : "No active projects in this scope"));
-    projs.forEach((p, idx) => {
-      const card = el("article", "card");
-      const hd = el("div", "card-hd");
-      const tw = el("div", "card-title-wrap");
-      tw.append(
-        el("span", "proj-idx", String(idx + 1).padStart(2, "0")),
-        el("h3", "card-title", p.name),
-        el("span", `scope-tag sc-${p.scope}`, p.scope),
-        el("span", "track-tag", p.track || "")
-      );
-      const bd = el("div", "card-badges");
-      bd.append(
-        el("span", "done-cnt", `✓ ${p.done_count || 0}`),
-        el("span", `proj-st ${PROJ_STATUS_CLASS[p.status] || "ps-pln"}`, p.status_label || p.status)
-      );
-      hd.append(tw, bd);
-      card.append(hd);
+        const openSteps = p.steps || [];
+        const shownOpen = openSteps.slice(0, 6);
+        const overflow = Math.max(0, openSteps.length - shownOpen.length);
+        const projDone = (doneByPid.get(p.id) || []).slice(0, 2);
 
-      if (!p.steps || !p.steps.length) {
-        card.append(el("div", "empty-note", isZh ? "当前无未完步骤" : "No open steps"));
-      } else {
-        const ul = el("ul", "step-list");
-        for (const s of p.steps) {
-          const [ic, label, icCls] = STATE_META[s.state] || ["·", s.state, "st-pln"];
-          const li = el("li", `step-item${s.is_ready === false ? " is-unready" : ""}`);
-          const line = el("div", "step-line");
-          const icEl = el("span", `st-ic ${icCls}`, ic); icEl.title = label;
-          line.append(icEl);
-          const pb = prioBadge(s.priority); if (pb) line.append(pb);
-          const rb = reviewTierBadge(s.review_tier); if (rb) line.append(rb);
-          line.append(el("span", "step-text", s.text));
-          if (["active", "waiting_human", "needs_review", "blocked"].includes(s.state) && s.age_label) {
-            line.append(el("span", `age-pill${s.is_stale ? " stale" : ""}`, s.age_label));
+        if (!shownOpen.length && !projDone.length) {
+          card.append(el("div", "soft-empty", TXT.noSteps));
+        } else {
+          const ul = el("ul", "s-list");
+          for (const s of shownOpen) {
+            const st = s.state || "planned";
+            const isReady = s.is_ready !== false;
+            const li = el("li", `s-row s-${st}${isReady ? "" : " is-unready"}`);
+            li.setAttribute("role", "button");
+            li.tabIndex = 0;
+            li.dataset.stepId = s.id;
+            const dw = el("span", "s-dot-wrap");
+            dw.title = TXT.states[st] || st;
+            dw.append(makeDot(st, isReady));
+            li.append(dw, el("span", "s-txt", s.text));
+            if (!isReady) {
+              const titles = Array.isArray(s.unmet_dep_titles) ? s.unmet_dep_titles : [];
+              li.append(el("span", "s-hint", titles.length ? `${TXT.waitPrefix}${shortText(titles[0], 11)}` : TXT.depWaiting));
+            } else if (s.date_label) {
+              li.append(el("span", s.date_urgent ? "s-hint is-alert" : "s-hint", s.date_label));
+            }
+            ul.append(li);
           }
-          line.append(makeSpecBtn(s.id, s.has_spec ? "Spec" : (isZh ? "详情" : "Details")));
-          const meta = el("div", "step-meta");
-          meta.append(el("span", "mono", s.id));
-          const bits = [];
-          if (s.due_date) bits.push(`due ${s.due_date}`);
-          if (s.wake_at) bits.push(`wake ${fmtShort(s.wake_at)}`);
-          if (s.owner) bits.push(s.owner);
-          if (bits.length) meta.append(el("span", "", bits.join(" · ")));
-          if (s.is_ready === false) {
-            const det = (s.unmet_dep_details && s.unmet_dep_details.length)
-              ? s.unmet_dep_details.map((d) => `${d.id}(${d.state})`).join(", ")
-              : (s.unmet_deps || []).join(", ");
-            meta.append(el("span", "dep-lock", `🔒 ${det}`));
-          } else if (s.depends_on && s.depends_on.length) {
-            meta.append(el("span", "dep-ok", "✓ deps met"));
+          for (const d of projDone) {
+            const li = el("li", "s-row s-done");
+            li.setAttribute("role", "button");
+            li.tabIndex = 0;
+            li.dataset.stepId = d.id;
+            const dw = el("span", "s-dot-wrap");
+            dw.title = TXT.states.done;
+            dw.append(makeDot("done", true));
+            li.append(dw, el("span", "s-txt", d.text));
+            ul.append(li);
           }
-          li.append(line, meta, el("div", "spec-slot"));
-          ul.append(li);
+          if (overflow > 0) ul.append(el("li", "s-more", TXT.moreSteps(overflow)));
+          card.append(ul);
         }
-        card.append(ul);
+        pCol.append(card);
       }
-      pGrid.append(card);
-    });
-
-    const msEl = document.getElementById("milestones-list");
-    msEl.replaceChildren();
-    const ms = data.milestones || [];
-    msEl.previousElementSibling.querySelector("span").textContent = String(ms.length);
-    if (!ms.length) msEl.append(el("div", "empty-note", isZh ? "近期无截止或唤醒节点" : "No upcoming deadlines or wakes"));
-    for (const m of ms) {
-      const row = el("div", "side-row");
-      const top = el("div", "side-top");
-      top.append(el("span", "date-tag", fmtShort(m.due_date || m.wake_at)));
-      const pb = prioBadge(m.priority); if (pb) top.append(pb);
-      top.append(el("span", "proj-mini", m.project_name), makeSpecBtn(m.id));
-      row.append(top, el("div", "side-txt", m.human_action || m.text), el("div", "spec-slot"));
-      msEl.append(row);
     }
 
-    const doneEl = document.getElementById("recent-done-list");
-    doneEl.replaceChildren();
-    const done = data.recent_done || [];
-    doneEl.previousElementSibling.querySelector("span").textContent = String(done.length);
-    if (!done.length) doneEl.append(el("div", "empty-note", isZh ? "近 24 小时暂无新完工步骤" : "No steps completed in the last 24h"));
-    for (const d of done) {
-      const row = el("div", "side-row");
-      const top = el("div", "side-top");
-      top.append(
-        el("span", "done-time", fmtShort(d.completed_at)),
-        el("span", `scope-tag sc-${d.scope}`, d.scope),
-        el("span", "proj-mini", d.project_name),
-        makeSpecBtn(d.id)
-      );
-      const txt = el("div", "side-txt");
-      txt.append(el("span", "st-ic st-done", "✓"), document.createTextNode(` ${d.text}`));
-      row.append(top, txt);
-      if (d.artifact_ref) row.append(el("div", "side-ref mono", d.artifact_ref));
-      row.append(el("div", "spec-slot"));
-      doneEl.append(row);
+    // Right rail 1: Needs Your Attention
+    const actBody = document.getElementById("actions-body");
+    const actCnt = document.getElementById("actions-cnt");
+    actBody.replaceChildren();
+    const seen = new Set();
+    const merged = [];
+    for (const w of (data.waiting_human || [])) {
+      const txt = String(w.display_action || w.text || "").trim();
+      const pid = String(w.project_id || "");
+      const k = `${pid}|${txt}`;
+      if (!txt || seen.has(k)) continue;
+      seen.add(k);
+      const subParts = [w.project_name || nameMap.get(pid) || ""];
+      if (w.date_label) subParts.push(w.date_label);
+      merged.push({ kind: "wh", stepId: w.id, text: txt, sub: subParts.filter(Boolean).join(" · "), urgent: true });
+    }
+    for (const it of (data.inbox || [])) {
+      if (it.to_agent !== "human") continue;
+      const txt = String(it.text || "").trim();
+      const pid = String(it.project_id || "");
+      const k = `${pid}|${txt}`;
+      if (!txt || seen.has(k)) continue;
+      seen.add(k);
+      const copyPayload = txt + (it.artifact_ref ? `\nref: ${it.artifact_ref}` : "");
+      const sub = nameMap.get(pid) || TXT.scopes[it.scope] || "";
+      merged.push({ kind: "inb", copyPayload, text: txt, sub, urgent: false });
+    }
+    if (actCnt) {
+      actCnt.replaceChildren();
+      if (merged.length) actCnt.append(el("span", "sec-cnt", merged.length));
+    }
+    if (!merged.length) {
+      actBody.append(el("div", "soft-empty", TXT.noActions));
+    } else {
+      const ul = el("ul", "a-list");
+      for (const a of merged) {
+        const li = el("li", "a-row");
+        const dw = el("span", "s-dot-wrap");
+        dw.append(el("span", a.urgent ? "st-dot is-alert" : "st-dot is-ring"));
+        const body = el("div", "a-body");
+        body.append(el("div", "a-txt", a.text));
+        if (a.sub) body.append(el("div", "a-sub", a.sub));
+        const cBtn = el("button", "copy-pill", TXT.copy);
+        cBtn.type = "button";
+        cBtn.title = TXT.copyCtx;
+        if (a.kind === "wh") {
+          li.setAttribute("role", "button");
+          li.tabIndex = 0;
+          li.dataset.stepId = a.stepId;
+          cBtn.dataset.copyStepId = a.stepId;
+        } else {
+          cBtn.dataset.copyText = a.copyPayload;
+        }
+        li.append(dw, body, cBtn);
+        ul.append(li);
+      }
+      actBody.append(ul);
+    }
+
+    // Right rail 2: Upcoming
+    const msBody = document.getElementById("milestones-body");
+    msBody.replaceChildren();
+    const ms = data.milestones || [];
+    if (!ms.length) {
+      msBody.append(el("div", "soft-empty", TXT.noMilestones));
+    } else {
+      const ul = el("ul", "m-list");
+      for (const m of ms.slice(0, 6)) {
+        const li = el("li", "m-row");
+        li.setAttribute("role", "button");
+        li.tabIndex = 0;
+        li.dataset.stepId = m.id;
+        li.append(
+          el("span", "m-date", m.mmdd || ""),
+          el("span", "m-txt", m.human_action || m.text),
+          el("span", m.urgent ? "m-cd is-alert" : "m-cd", m.countdown || "")
+        );
+        ul.append(li);
+      }
+      msBody.append(ul);
+    }
+
+    // Right rail 3: Completed today (omitted when 0)
+    const doneWrap = document.getElementById("recent-done-wrap");
+    doneWrap.replaceChildren();
+    const recent = data.recent_done || [];
+    if (recent.length > 0) {
+      const sec = el("section", "card rail-card rail-done");
+      const hd = el("div", "sec-hd");
+      hd.append(el("span", "", TXT.recentDone), el("span", "sec-cnt", recent.length));
+      sec.append(hd);
+      const ul = el("ul", "d-list");
+      for (const d of recent.slice(0, 5)) {
+        const li = el("li", "d-row");
+        li.setAttribute("role", "button");
+        li.tabIndex = 0;
+        li.dataset.stepId = d.id;
+        const dw = el("span", "s-dot-wrap");
+        dw.append(makeDot("done", true));
+        li.append(dw, el("span", "d-txt", d.text));
+        ul.append(li);
+      }
+      sec.append(ul);
+      doneWrap.append(sec);
     }
   }
 
@@ -1063,36 +1756,66 @@ _OBSERVER_JS = """
   }
 
   document.addEventListener("click", (ev) => {
-    const tab = ev.target.closest("a.tab[data-scope]");
+    if (ev.target === backdrop || ev.target.closest("#drawer-close")) {
+      closeDrawer();
+      return;
+    }
+    const copyStepBtn = ev.target.closest("button[data-copy-step-id]");
+    if (copyStepBtn) {
+      ev.stopPropagation();
+      copyStepContext(copyStepBtn.dataset.copyStepId, copyStepBtn);
+      return;
+    }
+    const copyTxtBtn = ev.target.closest("button[data-copy-text]");
+    if (copyTxtBtn) {
+      ev.stopPropagation();
+      copyText(copyTxtBtn.dataset.copyText || "", copyTxtBtn);
+      return;
+    }
+    const tab = ev.target.closest("a.seg-tab[data-scope]");
     if (tab) {
       ev.preventDefault();
       const sc = tab.dataset.scope || "all";
       if (sc !== currentScope) {
         currentScope = sc;
-        history.replaceState(null, "", sc === "all" ? "/" : `/?scope=${encodeURIComponent(sc)}`);
+        const url = sc === "all" ? "/" : `/?scope=${encodeURIComponent(sc)}`;
+        history.replaceState(null, "", url);
         refreshBoard(true);
       }
       return;
     }
-    const copyBtn = ev.target.closest("button.copy-btn[data-copy-step-id]");
-    if (copyBtn) { copyStepContext(copyBtn.dataset.copyStepId, copyBtn); return; }
-    const btn = ev.target.closest("button.spec-btn[data-step-id]");
-    if (btn) toggleSpec(btn.dataset.stepId, btn);
+    const stepTarget = ev.target.closest("[data-step-id]");
+    if (stepTarget && stepTarget.dataset.stepId) {
+      openDrawer(stepTarget.dataset.stepId, false);
+    }
+  });
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") { closeDrawer(); return; }
+    if ((ev.key === "Enter" || ev.key === " ") && document.activeElement?.dataset?.stepId) {
+      ev.preventDefault();
+      openDrawer(document.activeElement.dataset.stepId, false);
+    }
   });
 
   const dot = document.getElementById("live-dot");
-  if (typeof EventSource !== "undefined") {
+  function connectSSE() {
+    if (typeof EventSource === "undefined") return;
     const es = new EventSource("/api/events");
     es.addEventListener("fp", (ev) => {
-      dot.classList.remove("stale");
+      if (dot) dot.classList.remove("stale");
       try {
         const msg = JSON.parse(ev.data);
         if (msg.fp && msg.fp !== currentFp) refreshBoard(true);
       } catch {}
     });
-    es.onerror = () => dot.classList.add("stale");
+    es.onerror = () => { if (dot) dot.classList.add("stale"); };
   }
+  window.addEventListener("load", () => setTimeout(connectSSE, 1200));
   setInterval(() => refreshBoard(false).catch(() => {}), 15000);
+
+  const initialStep = urlParams.get("step");
+  if (initialStep) openDrawer(initialStep, true);
 })();
 """
 
@@ -1100,12 +1823,13 @@ _OBSERVER_JS = """
 def render_observer_html(payload: dict[str, Any]) -> str:
     loc = _norm_locale(payload.get("locale"))
     title = _UI_STRINGS[loc]["title"]
+    ro_hint = _UI_STRINGS[loc]["ro_hint"]
     body = _render_ssr_body(payload)
     return (
         "<!doctype html>\n"
         f'<html lang="{"zh-CN" if loc == "zh" else "en"}"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f"<title>{_e(title)} (READ-ONLY)</title>"
+        f"<title>{_e(title)} · {_e(ro_hint)}</title>"
         f"<style>{_OBSERVER_CSS}</style></head>"
         f'<body data-scope="{_e(payload["scope"])}" data-fp="{_e(payload["fp"])}" data-locale="{_e(loc)}">'
         f'<div class="shell">{body}</div>'
@@ -1149,7 +1873,6 @@ class ObserverHTTPServer(ThreadingHTTPServer):
             return self._bus_seq
 
     def make_store(self) -> BoardStore:
-        # Strictly physical SQLite mode=ro on every request
         return BoardStore(base_dir=self.base_dir, read_only=True)
 
     def shutdown(self) -> None:
@@ -1340,16 +2063,42 @@ class ObserverHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"ok": False, "error": "Missing required query param 'id'"}, head_only=head_only)
                 return
             try:
-                res = self.server.make_store().read_board(step_id=step_id)
+                store = self.server.make_store()
+                res = store.read_board(step_id=step_id)
+                step_obj = res["step"]
                 proj = res["projects"][0] if res.get("projects") else None
+
+                dep_steps: list[dict[str, Any]] = []
+                for dep_id in step_obj.get("depends_on") or []:
+                    try:
+                        d_res = store.read_board(step_id=dep_id)
+                        ds = d_res["step"]
+                        dep_steps.append(
+                            {
+                                "id": ds["id"],
+                                "text": ds.get("text", ds["id"]),
+                                "state": ds.get("state", "unknown"),
+                                "met": ds.get("state") == "done",
+                            }
+                        )
+                    except Exception:
+                        dep_steps.append({"id": dep_id, "text": dep_id, "state": "missing", "met": False})
+
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "read_only": True,
-                        "step": res["step"],
+                        "step": step_obj,
+                        "dep_steps": dep_steps,
                         "project": (
-                            {"id": proj["id"], "name": proj["name"], "scope": proj["scope"], "status": proj["status"]}
+                            {
+                                "id": proj["id"],
+                                "name": proj["name"],
+                                "track": proj.get("track", ""),
+                                "scope": proj["scope"],
+                                "status": proj["status"],
+                            }
                             if proj
                             else None
                         ),
@@ -1379,7 +2128,7 @@ class ObserverHandler(BaseHTTPRequestHandler):
                 self._send_bytes(200, page, "text/html; charset=utf-8", head_only=head_only, is_html=True)
             except Exception as exc:
                 err_html = (
-                    f"<!doctype html><meta charset='utf-8'><title>agentbus Observer</title>"
+                    f"<!doctype html><meta charset='utf-8'><title>AgentBus</title>"
                     f"<pre>Observer unavailable (read-only): {_e(exc)}</pre>"
                 ).encode("utf-8")
                 self._send_bytes(503, err_html, "text/html; charset=utf-8", head_only=head_only, is_html=True)

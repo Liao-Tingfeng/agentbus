@@ -201,28 +201,28 @@ def test_e1001_synthetic_demo_scenes_and_privacy_lock(tmp_path: Path):
         r1 = mod_d.run_scene(demo_dir, scene=1, locale="zh", reset=True, render=False)
         assert r1["ok"] is True and r1["synthetic_data_only"] is True
 
-        # Privacy lock: personal scope project exists in SQLite but MUST NOT appear in E1001 HTML
+        # Privacy lock: personal scope life projects exist in SQLite but MUST NOT appear in E1001 HTML
         store = BoardStore(base_dir=demo_dir, read_only=True)
         full_board = store.read_board()
-        assert any(p["id"] == "p_reading" and p["scope"] == "personal" for p in full_board["projects"])
+        assert any(p["id"] == "p_bills" and p["scope"] == "personal" for p in full_board["projects"])
+        assert any(p["id"] == "p_life" and p["scope"] == "personal" for p in full_board["projects"])
         html_doc = mod_r.build_e1001_html(full_board, locale="zh")
-        assert "智能语音台灯" in html_doc
-        assert "个人阅读清单" not in html_doc
-        assert "数据密集型应用系统设计" not in html_doc
+        assert "新年促销上线" in html_doc
+        assert "账单与缴费" not in html_doc
+        assert "猫粮" not in html_doc
 
         # Scene 2 must trigger both anti-preemption and L2 self-approval hard blocks
         r2 = mod_d.run_scene(demo_dir, scene=2, locale="zh", render=False)
         assert r2["preemption_guard_triggered"]
         assert r2["self_approval_guard_triggered"]
-        assert store.read_board(step_id="s_note_enc")["step"]["state"] == "done"
-        assert store.read_board(step_id="s_note_cli")["step"]["state"] == "active"
+        assert store.read_board(step_id="s_app_audit")["step"]["state"] == "done"
+        assert store.read_board(step_id="s_app_beta")["step"]["state"] == "active"
 
-        # Scene 3 clears waiting_human + inbox and automatically unlocks s_lamp_pcb
+        # Scene 3 clears waiting_human + work inbox and automatically unlocks s_launch_rollout
         r3 = mod_d.run_scene(demo_dir, scene=3, locale="zh", render=False)
         assert len(r3["resolved_inbox"]) == 1
-        assert store.read_board(step_id="s_lamp_mic")["step"]["state"] == "done"
-        assert store.read_board(step_id="s_lamp_pcb")["step"]["state"] == "active"
-        assert store.read_board(step_id="s_wx_ota")["step"]["state"] == "active"
+        assert store.read_board(step_id="s_launch_kv")["step"]["state"] == "done"
+        assert store.read_board(step_id="s_launch_rollout")["step"]["state"] == "active"
         assert store.read_board(scope="work", for_agent="human")["inbox"] == []
     finally:
         if str(eink_dir) in sys.path:
