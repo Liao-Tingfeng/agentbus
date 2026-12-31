@@ -1,0 +1,180 @@
+"""Tests for the 6-tool MCP facade, `agentbus init`, CLI commands, trigger events, and check-registry."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from agentbus import cli
+from agentbus.mcp_server import create_mcp_server
+from agentbus.store import BoardStore
+
+
+def _call_mcp_tool(mcp, name: str, arguments: dict) -> dict:
+    res = asyncio.run(mcp.call_tool(name, arguments))
+    if hasattr(res, "content"):
+        if getattr(res, "is_error", False) or getattr(res, "isError", False):
+            raise RuntimeError(res.content[0].text)
+        return json.loads(res.content[0].text)
+    contents = res[0] if isinstance(res, tuple) else res
+    return json.loads(contents[0].text)
+
+
+def test_mcp_six_tools_step_id_alias_inbox_autolink_and_open_summary(tmp_path: Path):
+    mcp = create_mcp_server(base_dir=tmp_path)
+    tools = asyncio.run(mcp.list_tools())
+    assert sorted(t.name for t in tools) == [
+        "board_history",
+        "board_read",
+        "board_upsert_project",
+        "board_upsert_step",
+        "inbox_post",
+        "inbox_resolve",
+    ]
+
+    # Create project & inbox via MCP
+    proj = _call_mcp_tool(
+        mcp,
+        "board_upsert_project",
+        {"id": "p_api", "name": "Gateway", "track": "Core", "scope": "work", "status": "active", "actor": "agent:lead"},
+    )
+    assert proj["id"] == "p_api" and proj["status"] == "active"
+
+    ib = _call_mcp_tool(
+        mcp,
+        "inbox_post",
+        {"to_agent": "agent:dev", "text": "Add rate limiter", "project_id": "p_api", "from_agent": "agent:lead"},
+    )
+
+    # Create step via step_id alias + inbox_id auto-link -> returns project_open_summary + linked_inbox
+    st = _call_mcp_tool(
+        mcp,
+        "board_upsert_step",
+        {
+            "step_id": "s_rl",
+            "project_id": "p_api",
+            "text": "Add token bucket",
+            "state": "active",
+            "priority": "p0",
+            "review_tier": "l1",
+            "owner": "agent:dev",
+            "spec": "Detailed rate-limiter design spec",
+            "inbox_id": ib["id"],
+            "actor": "agent:dev",
+        },
+    )
+    assert st["id"] == "s_rl"
+    assert st["linked_inbox"] == {"id": ib["id"], "status": "acked", "changed": True}
+    assert st["project_open_summary"]["open_count"] == 1
+    assert st["project_open_summary"]["steps"][0]["id"] == "s_rl"
+
+    # Compact default board_read omits spec; step_id expands spec
+    compact = _call_mcp_tool(mcp, "board_read", {"scope": "work"})
+    s_compact = compact["projects"][0]["steps"][0]
+    assert "spec" not in s_compact and s_compact["has_spec"] is True
+
+    expanded = _call_mcp_tool(mcp, "board_read", {"step_id": "s_rl"})
+    assert expanded["step"]["spec"] == "Detailed rate-limiter design spec"
+
+    # History returns immutable audit events
+    hist = _call_mcp_tool(mcp, "board_history", {"since_days": 1, "scope": "work"})
+    assert len(hist["events"]) >= 3
+
+    # Conflicting id + step_id and unknown extra parameters MUST be rejected at MCP boundary
+    with pytest.raises(Exception):
+        _call_mcp_tool(
+            mcp,
+            "board_upsert_step",
+            {"id": "s_rl", "step_id": "s_other", "project_id": "p_api", "text": "Mismatch"},
+        )
+    with pytest.raises(Exception):
+        _call_mcp_tool(
+            mcp,
+            "board_upsert_step",
+            {"id": "s_rl", "project_id": "p_api", "unknown_ghost_param": "boom"},
+        )
+
+
+def test_cli_init_demo_snippets_trigger_events_and_check_registry(tmp_path: Path, capsys):
+    base = tmp_path / "ab"
+    assert cli.main(["--base-dir", str(base), "init", "--demo", "--json"]) == 0
+    init_res = json.loads(capsys.readouterr().out)
+    assert init_res["ok"] is True
+    assert init_res["demo_seeded"] is True
+    assert (base / "data" / "board.db").is_file()
+    assert (base / "registry.json").is_file()
+    # Ensure install snippets NEVER suggest `pip install agentbus` (PyPI name collision)
+    snippets_blob = json.dumps(init_res["snippets"])
+    assert "pip install agentbus" not in snippets_blob
+    assert "Liao-Tingfeng/agentbus" in snippets_blob
+
+    # check-registry passes for demo project (registered in template registry.json)
+    assert cli.main(["--base-dir", str(base), "check-registry"]) == 0
+    chk = json.loads(capsys.readouterr().out)
+    assert chk["ok"] is True and chk["orphan_work_projects"] == []
+
+    # emit-event redacts secrets, computes pre-truncation critical flag, and deduplicates by event_key
+    secret_payload = json.dumps({"api_key": "sk-supersecret1234567890", "risk": {"kill_switch": True}})
+    assert (
+        cli.main(
+            [
+                "--base-dir", str(base), "emit-event",
+                "--type", "job_failed", "--project", "p_demo", "--source", "nightly-ci",
+                "--key", "ci:run-1", "--summary", "Nightly job failed", "--payload", secret_payload,
+            ]
+        )
+        == 0
+    )
+    ev1 = json.loads(capsys.readouterr().out)
+    assert ev1["event_type"] == "job.failed"
+    assert ev1["is_critical"] is True and ev1["has_anomaly"] is True
+    assert "sk-supersecret" not in ev1["payload"] and "[REDACTED]" in ev1["payload"]
+
+    # Same event_key deduplicates
+    assert (
+        cli.main(
+            [
+                "--base-dir", str(base), "emit-event",
+                "--type", "job.failed", "--project", "p_demo", "--source", "nightly-ci",
+                "--key", "ci:run-1", "--summary", "Nightly job failed",
+            ]
+        )
+        == 0
+    )
+    ev_dup = json.loads(capsys.readouterr().out)
+    assert ev_dup["deduplicated"] is True and ev_dup["should_trigger"] is False
+
+    # ack-events marks processed
+    assert cli.main(["--base-dir", str(base), "ack-events", "--ids", ev1["id"], "--note", "triaged"]) == 0
+    ack = json.loads(capsys.readouterr().out)
+    assert ack["updated"] == 1
+
+    # wake-and-snapshot skips unready agent step inbox while waking ready due step
+    store = BoardStore(base_dir=base)
+    store.upsert_step(
+        id="s_due_ready",
+        project_id="p_demo",
+        text="Due ready task",
+        state="waiting_time",
+        wake_at="2020-01-01T00:00:00Z",
+        owner="agent:worker",
+    )
+    assert cli.main(["--base-dir", str(base), "wake-and-snapshot", "--scopes", "work", "--compact"]) == 0
+    wake_out = json.loads(capsys.readouterr().out)
+    assert [w["id"] for w in wake_out["woken_steps"]] == ["s_due_ready"]
+    assert wake_out["woken_steps"][0]["inbox_id"]
+
+    # L2 R1 P1-3: multi-scope wake-and-snapshot strictly excludes unselected scopes (e.g. research)
+    store.upsert_project(id="p_res_hid", name="Hidden Research", track="R&D", scope="research", status="active")
+    store.upsert_project(id="p_per_vis", name="Personal List", track="Life", scope="personal", status="active")
+    store.upsert_step(id="s_res_ms", project_id="p_res_hid", text="Research deadline", state="planned", due_date="2027-03-01")
+    store.post_inbox(to_agent="human", text="Research secret inbox", project_id="p_res_hid", from_agent="agent:res")
+    assert cli.main(["--base-dir", str(base), "wake-and-snapshot", "--scopes", "work,personal", "--compact"]) == 0
+    multi = json.loads(capsys.readouterr().out)
+    assert {p["scope"] for p in multi["projects"]} <= {"work", "personal"}
+    assert "p_res_hid" not in {p["id"] for p in multi["projects"]}
+    assert "s_res_ms" not in {m["id"] for m in multi["milestones"]}
+    assert all(i["scope"] in {"work", "personal"} for i in multi["inbox"])

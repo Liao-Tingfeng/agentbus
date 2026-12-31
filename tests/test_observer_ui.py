@@ -1,0 +1,171 @@
+"""Tests for the strictly physically read-only `agentbus.observer_ui`."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import sqlite3
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from agentbus.events import EventBus
+from agentbus.observer_ui import (
+    DEFAULT_HOST,
+    DEFAULT_PORT,
+    build_observer_payload,
+    create_observer_server,
+    format_elapsed_age,
+    is_loopback_host,
+)
+from agentbus.store import BoardStore
+
+
+def _seed(tmp_path: Path) -> tuple[BoardStore, EventBus]:
+    bus = EventBus()
+    store = BoardStore(base_dir=tmp_path, event_bus=bus)
+    store.upsert_project(id="p_work", name="API <script>x</script>", track="Core", scope="work", status="active", priority=10)
+    store.upsert_project(id="p_res", name="Research Lab", track="ML", scope="research", status="active", priority=20)
+    store.upsert_project(id="p_life", name="Home Tasks", track="Life", scope="personal", status="planned", priority=30)
+
+    store.upsert_step(
+        id="s_pre",
+        project_id="p_work",
+        text="Run bench suite",
+        state="blocked",
+        priority="p1",
+        review_tier="l1",
+        owner="agent:dev",
+        spec="Bench details <img src=x onerror=alert(1)>",
+    )
+    store.upsert_step(
+        id="s_wh",
+        project_id="p_work",
+        text="Confirm canary budget and deploy",
+        human_action="Approve canary",
+        state="waiting_human",
+        priority="p0",
+        due_date="2027-01-10",
+        owner="human",
+        spec="Full canary approval context (loaded on demand only)",
+    )
+    store.upsert_step(
+        id="s_locked",
+        project_id="p_work",
+        text="Ship v1.0 release",
+        state="planned",
+        priority="p0",
+        review_tier="l2",
+        depends_on=["s_pre"],
+        owner="agent:dev",
+    )
+    store.upsert_step(
+        id="s_done",
+        project_id="p_work",
+        text="Land auth tests",
+        state="done",
+        owner="agent:dev",
+        artifact_ref="commit:1122334",
+        spec="Long test log hidden from /api/board",
+    )
+    store.post_inbox(
+        to_agent="human",
+        text="Sign off budget",
+        kind="decision",
+        project_id="p_work",
+        priority="p0",
+        from_agent="agent:dev",
+        artifact_ref="<b>unsafe-ref</b>",
+    )
+    return store, bus
+
+
+def _req(host: str, port: int, method: str, path: str, headers: dict[str, str] | None = None):
+    conn = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        return resp.status, dict(resp.getheaders()), resp.read()
+    finally:
+        conn.close()
+
+
+def test_observer_loopback_lock_readonly_sqlite_and_elapsed_age(tmp_path: Path):
+    assert DEFAULT_HOST == "127.0.0.1"
+    assert DEFAULT_PORT == 8788
+    assert is_loopback_host("127.0.0.1") and is_loopback_host("::1") and not is_loopback_host("0.0.0.0")
+
+    with pytest.raises(ValueError, match="loopback"):
+        create_observer_server(base_dir=tmp_path, host="0.0.0.0", port=0)
+
+    store, _ = _seed(tmp_path)
+    with pytest.raises(PermissionError, match="read_only"):
+        build_observer_payload(store)
+
+    ro = BoardStore(base_dir=tmp_path, read_only=True)
+    conn = ro._connect()
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("DELETE FROM steps")
+    finally:
+        conn.close()
+
+    # Elapsed age formatting + 24h stale detection
+    now = datetime(2026, 6, 10, 12, 0, tzinfo=timezone.utc)
+    assert format_elapsed_age((now - timedelta(minutes=12)).strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc=now) == ("12m", False)
+    assert format_elapsed_age((now - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc=now) == ("6h", False)
+    assert format_elapsed_age((now - timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ"), now_utc=now) == ("1d", True)
+
+
+def test_observer_http_405_xss_escaping_copy_context_age_and_sse(tmp_path: Path):
+    _, bus = _seed(tmp_path)
+    srv = create_observer_server(base_dir=tmp_path, host="127.0.0.1", port=0, sse_poll_interval=0.05, event_bus=bus)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    host, port = srv.server_address[:2]
+    try:
+        # Mutating HTTP verbs strictly 405
+        for verb in ("POST", "PUT", "PATCH", "DELETE", "OPTIONS"):
+            st, hdrs, body = _req(host, port, verb, "/api/board")
+            assert st == 405 and hdrs.get("Allow") == "GET, HEAD" and json.loads(body)["ok"] is False
+
+        # /api/board returns lean payload with age_label, unmet_dep_details, review_tier, zero inline specs
+        st, hdrs, body = _req(host, port, "GET", "/api/board")
+        assert st == 200 and hdrs.get("X-Frame-Options") == "DENY"
+        data = json.loads(body)
+        assert data["read_only"] is True
+        assert "Full canary approval context" not in body.decode("utf-8")
+        work_p = next(p for p in data["projects"] if p["id"] == "p_work")
+        locked = next(s for s in work_p["steps"] if s["id"] == "s_locked")
+        assert locked["unmet_dep_details"] == [{"id": "s_pre", "state": "blocked"}]
+        assert locked["review_tier"] == "l2"
+        assert data["waiting_human"][0]["age_label"]
+
+        # 304 Not Modified on matching fp
+        assert _req(host, port, "GET", f"/api/board?fp={data['fp']}")[0] == 304
+
+        # On-demand /api/step expands full spec
+        st_s, _, body_s = _req(host, port, "GET", "/api/step?id=s_wh")
+        assert st_s == 200 and "Full canary approval context" in json.loads(body_s)["step"]["spec"]
+
+        # SSE emits fp cleanly
+        st_sse, hdrs_sse, body_sse = _req(host, port, "GET", "/api/events?once=1")
+        assert st_sse == 200 and "text/event-stream" in hdrs_sse.get("Content-Type", "")
+        assert f'"fp": "{data["fp"]}"' in body_sse.decode("utf-8")
+
+        # HTML: strict CSP, zero <form>/<input>/innerHTML, XSS escaped, Copy Context button & dep-state lock rendered
+        st_h, hdrs_h, body_h = _req(host, port, "GET", "/")
+        assert st_h == 200 and "form-action 'none'" in hdrs_h.get("Content-Security-Policy", "")
+        html_str = body_h.decode("utf-8")
+        assert "<form" not in html_str.lower() and "<input" not in html_str.lower() and "innerHTML" not in html_str
+        assert "Copy Context" in html_str and 'data-copy-step-id="s_wh"' in html_str
+        assert "s_pre(blocked)" in html_str
+        assert "b-l1" in html_str and "b-l2" in html_str
+        assert "<script>x</script>" not in html_str and "&lt;script&gt;x&lt;/script&gt;" in html_str
+        assert "<b>unsafe-ref</b>" not in html_str and "&lt;b&gt;unsafe-ref&lt;/b&gt;" in html_str
+    finally:
+        srv.shutdown()
+        thread.join(timeout=3)
+        srv.server_close()
