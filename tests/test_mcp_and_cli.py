@@ -178,3 +178,52 @@ def test_cli_init_demo_snippets_trigger_events_and_check_registry(tmp_path: Path
     assert "p_res_hid" not in {p["id"] for p in multi["projects"]}
     assert "s_res_ms" not in {m["id"] for m in multi["milestones"]}
     assert all(i["scope"] in {"work", "personal"} for i in multi["inbox"])
+
+
+def test_e1001_synthetic_demo_scenes_and_privacy_lock(tmp_path: Path):
+    import importlib.util
+    import sys
+
+    eink_dir = Path(__file__).resolve().parent.parent / "plugins" / "eink-e1001"
+    sys.path.insert(0, str(eink_dir))
+    try:
+        spec_r = importlib.util.spec_from_file_location("render_e1001", eink_dir / "render_e1001.py")
+        mod_r = importlib.util.module_from_spec(spec_r)
+        assert spec_r and spec_r.loader
+        spec_r.loader.exec_module(mod_r)
+
+        spec_d = importlib.util.spec_from_file_location("demo_showcase", eink_dir / "demo_showcase.py")
+        mod_d = importlib.util.module_from_spec(spec_d)
+        assert spec_d and spec_d.loader
+        spec_d.loader.exec_module(mod_d)
+
+        demo_dir = tmp_path / "demo_e1001"
+        r1 = mod_d.run_scene(demo_dir, scene=1, locale="zh", reset=True, render=False)
+        assert r1["ok"] is True and r1["synthetic_data_only"] is True
+
+        # Privacy lock: personal scope project exists in SQLite but MUST NOT appear in E1001 HTML
+        store = BoardStore(base_dir=demo_dir, read_only=True)
+        full_board = store.read_board()
+        assert any(p["id"] == "p_reading" and p["scope"] == "personal" for p in full_board["projects"])
+        html_doc = mod_r.build_e1001_html(full_board, locale="zh")
+        assert "智能语音台灯" in html_doc
+        assert "个人阅读清单" not in html_doc
+        assert "数据密集型应用系统设计" not in html_doc
+
+        # Scene 2 must trigger both anti-preemption and L2 self-approval hard blocks
+        r2 = mod_d.run_scene(demo_dir, scene=2, locale="zh", render=False)
+        assert r2["preemption_guard_triggered"]
+        assert r2["self_approval_guard_triggered"]
+        assert store.read_board(step_id="s_note_enc")["step"]["state"] == "done"
+        assert store.read_board(step_id="s_note_cli")["step"]["state"] == "active"
+
+        # Scene 3 clears waiting_human + inbox and automatically unlocks s_lamp_pcb
+        r3 = mod_d.run_scene(demo_dir, scene=3, locale="zh", render=False)
+        assert len(r3["resolved_inbox"]) == 1
+        assert store.read_board(step_id="s_lamp_mic")["step"]["state"] == "done"
+        assert store.read_board(step_id="s_lamp_pcb")["step"]["state"] == "active"
+        assert store.read_board(step_id="s_wx_ota")["step"]["state"] == "active"
+        assert store.read_board(scope="work", for_agent="human")["inbox"] == []
+    finally:
+        if str(eink_dir) in sys.path:
+            sys.path.remove(str(eink_dir))

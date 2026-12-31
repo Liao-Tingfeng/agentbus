@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import html
 import json
 import os
+import shutil
 import struct
+import subprocess
 import tempfile
 import zlib
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-
-from PIL import Image
 
 from agentbus.guards import localize_status, step_priority_rank
 from agentbus.sanitize import truncate_visual_width
@@ -297,8 +298,10 @@ html,body{{width:800px;height:480px;overflow:hidden;background:#FFF;color:#000;f
 </div></body></html>"""
 
 
-def encode_2bit_grayscale_png(im_l: Image.Image) -> bytes:
+def encode_2bit_grayscale_png(im_l: Any) -> bytes:
     """Encode an 800x480 Pillow 'L' image into native 2-bit grayscale PNG (color_type=0, bit_depth=2)."""
+    from PIL import Image
+
     im = im_l.convert("L")
     if im.size != (800, 480):
         im = im.resize((800, 480), Image.Resampling.LANCZOS)
@@ -323,20 +326,70 @@ def encode_2bit_grayscale_png(im_l: Image.Image) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + _chunk(b"IEND", b"")
 
 
-def render_html_to_2bit_png(html_doc: str) -> bytes:
-    from playwright.sync_api import sync_playwright
+def _find_chromium_binary() -> str | None:
+    env_bin = os.environ.get("E1001_CHROME_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+        shutil.which("google-chrome"),
+        shutil.which("google-chrome-stable"),
+        shutil.which("msedge"),
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(c)
+    return None
 
+
+def _screenshot_with_chromium(chrome_bin: str, html_path: str, raw_png: str) -> bool:
+    cmd = [
+        chrome_bin,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-extensions",
+        "--force-device-scale-factor=1",
+        "--window-size=800,480",
+        "--hide-scrollbars",
+        f"--screenshot={raw_png}",
+        Path(html_path).resolve().as_uri(),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        return res.returncode == 0 and Path(raw_png).is_file() and Path(raw_png).stat().st_size > 100
+    except Exception:
+        return False
+
+
+def render_html_to_2bit_png(html_doc: str) -> bytes:
     with tempfile.NamedTemporaryFile("w", suffix=".html", encoding="utf-8", delete=False) as tf:
         tf.write(html_doc)
         html_path = tf.name
     raw_png = html_path + ".png"
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-gpu"])
-            page = browser.new_page(viewport={"width": 800, "height": 480}, device_scale_factor=1)
-            page.goto(f"file://{html_path}", wait_until="load", timeout=10000)
-            page.screenshot(path=raw_png, full_page=False)
-            browser.close()
+        chrome_bin = _find_chromium_binary()
+        rendered = bool(chrome_bin and _screenshot_with_chromium(chrome_bin, html_path, raw_png))
+        if not rendered:
+            try:
+                from playwright.sync_api import sync_playwright
+            except ImportError as exc:
+                raise RuntimeError(
+                    "No system Chrome/Chromium binary found and Playwright is not installed. "
+                    "Install Chrome/Chromium (or set E1001_CHROME_BIN), or install `agentbus[eink-playwright]`."
+                ) from exc
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-gpu"])
+                page = browser.new_page(viewport={"width": 800, "height": 480}, device_scale_factor=1)
+                page.goto(Path(html_path).resolve().as_uri(), wait_until="load", timeout=10000)
+                page.screenshot(path=raw_png, full_page=False)
+                browser.close()
+        from PIL import Image
+
         return encode_2bit_grayscale_png(Image.open(raw_png))
     finally:
         for pth in (html_path, raw_png):
@@ -346,7 +399,12 @@ def render_html_to_2bit_png(html_doc: str) -> bytes:
                 pass
 
 
-def render_board_to_cache(base_dir: Path | str | None = None, *, locale: str | None = None) -> dict[str, Any]:
+def render_board_to_cache(
+    base_dir: Path | str | None = None,
+    *,
+    locale: str | None = None,
+    output_path: Path | str | None = None,
+) -> dict[str, Any]:
     base = Path(base_dir) if base_dir is not None else DEFAULT_BASE_DIR
     store = BoardStore(base_dir=base, read_only=True)
     board = store.read_board(scope="work")
@@ -354,6 +412,21 @@ def render_board_to_cache(base_dir: Path | str | None = None, *, locale: str | N
     now = datetime.now(timezone.utc)
     png_bytes = render_html_to_2bit_png(build_e1001_html(board, now_dt=now, locale=loc))
     digest = hashlib.sha256(png_bytes).hexdigest()[:12]
+
+    if output_path is not None:
+        out_file = Path(output_path)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = out_file.with_suffix(f".{os.getpid()}.tmp")
+        tmp_out.write_bytes(png_bytes)
+        os.replace(tmp_out, out_file)
+        return {
+            "hash": digest,
+            "bytes": len(png_bytes),
+            "output": str(out_file),
+            "rendered_at_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "date_utc": now.strftime("%Y-%m-%d"),
+            "data_fingerprint": store.data_fingerprint(),
+        }
 
     state_dir = base / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -374,5 +447,15 @@ def render_board_to_cache(base_dir: Path | str | None = None, *, locale: str | N
     return meta
 
 
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(prog="render-e1001")
+    p.add_argument("--base-dir", default=None, help="AgentBus data directory (default: $AGENTBUS_DIR or ~/.agentbus)")
+    p.add_argument("--locale", default=None, choices=["en", "zh"], help="Display language")
+    p.add_argument("--output", default=None, help="Optional explicit output PNG path")
+    args = p.parse_args(argv)
+    print(json.dumps(render_board_to_cache(args.base_dir, locale=args.locale, output_path=args.output), ensure_ascii=False))
+    return 0
+
+
 if __name__ == "__main__":
-    print(json.dumps(render_board_to_cache(), ensure_ascii=False))
+    raise SystemExit(main())
