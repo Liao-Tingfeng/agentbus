@@ -43,6 +43,7 @@ from agentbus.sanitize import (
     normalize_depends_on_input,
     parse_depends_on_json,
     truncate_visual_width,
+    validate_iso_date,
     visual_width,
 )
 from agentbus.trigger_events import (
@@ -144,6 +145,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('p0', 'normal')),
     text TEXT NOT NULL,
     artifact_ref TEXT NOT NULL DEFAULT '',
+    due_date TEXT,
     status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'acked', 'done')),
     idempotency_key TEXT UNIQUE,
     created_at TEXT NOT NULL,
@@ -298,13 +300,14 @@ class BoardStore:
                     priority TEXT NOT NULL DEFAULT 'normal' CHECK(priority IN ('p0', 'normal')),
                     text TEXT NOT NULL,
                     artifact_ref TEXT NOT NULL DEFAULT '',
+                    due_date TEXT,
                     status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'acked', 'done')),
                     idempotency_key TEXT UNIQUE,
                     created_at TEXT NOT NULL,
                     resolved_at TEXT
                 )
                 """,
-                "id, from_agent, to_agent, project_id, scope, kind, priority, text, artifact_ref, status, idempotency_key, created_at, resolved_at",
+                "id, from_agent, to_agent, project_id, scope, kind, priority, text, artifact_ref, due_date, status, idempotency_key, created_at, resolved_at",
             ),
             (
                 "trigger_events",
@@ -340,7 +343,10 @@ class BoardStore:
                         for c in [x.strip() for x in cols_csv.split(",")]
                     ]
                 else:
-                    sel_exprs = [c.strip() for c in cols_csv.split(",")]
+                    sel_exprs = [
+                        c if c in tcols else ("NULL" if c == "due_date" else "''")
+                        for c in [x.strip() for x in cols_csv.split(",")]
+                    ]
                 conn.execute("PRAGMA foreign_keys=OFF;")
                 try:
                     conn.execute("BEGIN IMMEDIATE")
@@ -440,6 +446,19 @@ class BoardStore:
         finally:
             conn.execute("PRAGMA foreign_keys=ON;")
 
+    def _migrate_inbox_schema(self, conn: sqlite3.Connection) -> None:
+        """Idempotently add optional `due_date` column to `inbox` for standalone dated ad-hoc todos."""
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(inbox)").fetchall()}
+        if cols and "due_date" not in cols:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("ALTER TABLE inbox ADD COLUMN due_date TEXT")
+                conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback(conn)
+                raise
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_due ON inbox(due_date) WHERE due_date IS NOT NULL")
+
     def _init_db(self) -> None:
         conn = self._connect()
         try:
@@ -447,6 +466,7 @@ class BoardStore:
             conn.executescript(SCHEMA_SQL)
             self._migrate_projects_and_scopes_schema(conn)
             self._migrate_steps_schema(conn)
+            self._migrate_inbox_schema(conn)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_steps_wake ON steps(wake_at) WHERE wake_at IS NOT NULL")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_inbox_open ON inbox(status, to_agent, scope)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_trigger_events_pending ON trigger_events(status, project_id, created_at)")
@@ -1109,11 +1129,12 @@ class BoardStore:
         to_agent: str,
         text: str,
         kind: str = "handoff",
-        project_id: str = "",
+        project_id: str | None = "",
         scope: str | None = None,
         priority: str = "normal",
         from_agent: str = "agent",
         artifact_ref: str = "",
+        due_date: str | None = None,
         idempotency_key: str = "",
     ) -> dict[str, Any]:
         if self.read_only:
@@ -1128,8 +1149,11 @@ class BoardStore:
             raise ValueError(f"Invalid inbox kind '{kind}'; expected one of {VALID_INBOX_KINDS}")
         if priority not in VALID_INBOX_PRIORITIES:
             raise ValueError(f"Invalid inbox priority '{priority}'; expected one of {VALID_INBOX_PRIORITIES}")
+        due_val = (due_date or "").strip() or None
+        if due_val is not None:
+            validate_iso_date(due_val, "due_date")
 
-        pid = project_id.strip() or None
+        pid = (project_id or "").strip() or None
         idem = idempotency_key.strip() or None
         now = utc_now_iso()
         conn = self._connect()
@@ -1168,11 +1192,11 @@ class BoardStore:
                 """
                 INSERT INTO inbox(
                     id, from_agent, to_agent, project_id, scope, kind, priority,
-                    text, artifact_ref, status, idempotency_key, created_at, resolved_at
+                    text, artifact_ref, due_date, status, idempotency_key, created_at, resolved_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL)
                 """,
-                (msg_id, from_agent.strip() or "agent", to_agent, pid, effective_scope, kind, priority, text, artifact_ref.strip(), idem, now),
+                (msg_id, from_agent.strip() or "agent", to_agent, pid, effective_scope, kind, priority, text, artifact_ref.strip(), due_val, idem, now),
             )
             row = dict(conn.execute("SELECT * FROM inbox WHERE id = ?", (msg_id,)).fetchone())
             ev = self._record_event(conn, from_agent.strip() or "agent", "inbox", msg_id, "post", row)
@@ -1393,7 +1417,7 @@ class BoardStore:
                     i_params.append(for_agent)
                 i_sql = "SELECT * FROM inbox WHERE " + " AND ".join(i_where)
                 i_sql += " ORDER BY CASE priority WHEN 'p0' THEN 0 ELSE 1 END, created_at ASC"
-                inbox_rows = [dict(r) for r in conn.execute(i_sql, i_params).fetchall()]
+                inbox_rows = [{**dict(r), "due_date": r["due_date"] if "due_date" in r.keys() else None} for r in conn.execute(i_sql, i_params).fetchall()]
 
             cfg = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM config").fetchall()}
 

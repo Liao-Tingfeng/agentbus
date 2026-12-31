@@ -419,9 +419,38 @@ def test_r1_p1_earliest_legacy_chinese_db_without_wake_at_migrates_and_reads_cle
     try:
         cols = {r["name"] for r in conn2.execute("PRAGMA table_info(steps)").fetchall()}
         idxs = {r["name"] for r in conn2.execute("PRAGMA index_list(steps)").fetchall()}
+        inbox_cols = {r["name"] for r in conn2.execute("PRAGMA table_info(inbox)").fetchall()}
+        inbox_idxs = {r["name"] for r in conn2.execute("PRAGMA index_list(inbox)").fetchall()}
         assert {"wake_at", "spec", "human_action", "priority", "review_tier", "depends_on"}.issubset(cols)
         assert "idx_steps_wake" in idxs
+        assert "due_date" in inbox_cols
+        assert "idx_inbox_due" in inbox_idxs
     finally:
         conn2.close()
     assert rw.read_board(scope="work")["projects"][0]["steps"][0]["review_tier"] == "l0"
+
+
+def test_inbox_due_date_standalone_adhoc_validation_and_legacy_ro(tmp_path: Path):
+    """Standalone ad-hoc human todos support optional validated inbox.due_date and survive legacy read-only DBs."""
+    store = BoardStore(base_dir=tmp_path)
+    # Invalid calendar dates MUST be rejected
+    with pytest.raises(ValueError, match="Invalid calendar due_date"):
+        store.post_inbox(to_agent="human", text="Submit receipts", scope="work", due_date="2026-02-30")
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        store.post_inbox(to_agent="human", text="Submit receipts", scope="work", due_date="02/30/2026")
+
+    # Standalone ad-hoc human todo (project_id=None) with valid due_date persists and reads back cleanly
+    ib = store.post_inbox(
+        to_agent="human",
+        text="Submit travel form",
+        scope="work",
+        priority="p0",
+        due_date="2027-02-14",
+        from_agent="agent:assistant",
+    )
+    assert ib["project_id"] is None
+    assert ib["due_date"] == "2027-02-14"
+    board = store.read_board(scope="work")
+    assert len(board["inbox"]) == 1 and board["inbox"][0]["due_date"] == "2027-02-14"
+    assert board["projects"] == []  # standalone ad-hoc todo never creates or pollutes projects!
 

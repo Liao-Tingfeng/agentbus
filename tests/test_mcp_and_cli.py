@@ -48,6 +48,19 @@ def test_mcp_six_tools_step_id_alias_inbox_autolink_and_open_summary(tmp_path: P
         "inbox_post",
         {"to_agent": "agent:dev", "text": "Add rate limiter", "project_id": "p_api", "from_agent": "agent:lead"},
     )
+    ib_adhoc = _call_mcp_tool(
+        mcp,
+        "inbox_post",
+        {
+            "to_agent": "human",
+            "text": "File expense report",
+            "scope": "work",
+            "priority": "p0",
+            "due_date": "2027-02-01",
+            "from_agent": "agent:assistant",
+        },
+    )
+    assert ib_adhoc["project_id"] is None and ib_adhoc["due_date"] == "2027-02-01"
 
     # Create step via step_id alias + inbox_id auto-link -> returns project_open_summary + linked_inbox
     st = _call_mcp_tool(
@@ -110,6 +123,24 @@ def test_cli_init_demo_snippets_trigger_events_and_check_registry(tmp_path: Path
     snippets_blob = json.dumps(init_res["snippets"])
     assert "pip install agentbus" not in snippets_blob
     assert "Liao-Tingfeng/agentbus" in snippets_blob
+
+    # post-inbox --due-date creates a standalone ad-hoc human todo with due_date surfaced in compact snapshot
+    assert (
+        cli.main(
+            [
+                "--base-dir", str(base), "post-inbox",
+                "--to", "human", "--scope", "work", "--priority", "p0",
+                "--due-date", "2027-03-15", "--text", "File Q1 expense",
+            ]
+        )
+        == 0
+    )
+    ib_cli = json.loads(capsys.readouterr().out)
+    assert ib_cli["posted"] is True and ib_cli["id"]
+    assert cli.main(["--base-dir", str(base), "snapshot", "--scope", "work", "--compact"]) == 0
+    snap_cli = json.loads(capsys.readouterr().out)
+    cli_item = next(x for x in snap_cli["inbox"] if x["id"] == ib_cli["id"])
+    assert cli_item["project_id"] is None and cli_item["due_date"] == "2027-03-15"
 
     # check-registry passes for demo project (registered in template registry.json)
     assert cli.main(["--base-dir", str(base), "check-registry"]) == 0
@@ -201,14 +232,23 @@ def test_e1001_synthetic_demo_scenes_and_privacy_lock(tmp_path: Path):
         r1 = mod_d.run_scene(demo_dir, scene=1, locale="zh", reset=True, render=False)
         assert r1["ok"] is True and r1["synthetic_data_only"] is True
 
-        # Privacy lock: personal scope life projects exist in SQLite but MUST NOT appear in E1001 HTML
+        # Privacy lock: personal scope life projects & ad-hoc todos exist in SQLite but MUST NOT appear in E1001 HTML
         store = BoardStore(base_dir=demo_dir, read_only=True)
         full_board = store.read_board()
         assert any(p["id"] == "p_bills" and p["scope"] == "personal" for p in full_board["projects"])
-        assert any(p["id"] == "p_life" and p["scope"] == "personal" for p in full_board["projects"])
+        assert any(p["id"] == "p_weekend" and p["scope"] == "personal" for p in full_board["projects"])
+        assert any(
+            i["project_id"] is None and i["scope"] == "work" and i["due_date"]
+            for i in full_board["inbox"]
+        )
         html_doc = mod_r.build_e1001_html(full_board, locale="zh")
         assert "新年促销上线" in html_doc
-        assert "账单与缴费" not in html_doc
+        assert "提交12月差旅报销单" in html_doc
+        assert ">临<" in html_doc
+        # Unified left-to-right visual priority on E1001: top-left actions -> bottom-left schedule -> right projects
+        assert html_doc.index('class="act-zone"') < html_doc.index('class="dl-zone"') < html_doc.index('class="right"')
+        assert "家里账单与缴费" not in html_doc
+        assert "丰巢" not in html_doc
         assert "猫粮" not in html_doc
 
         # Scene 2 must trigger both anti-preemption and L2 self-approval hard blocks
@@ -218,9 +258,9 @@ def test_e1001_synthetic_demo_scenes_and_privacy_lock(tmp_path: Path):
         assert store.read_board(step_id="s_app_audit")["step"]["state"] == "done"
         assert store.read_board(step_id="s_app_beta")["step"]["state"] == "active"
 
-        # Scene 3 clears waiting_human + work inbox and automatically unlocks s_launch_rollout
+        # Scene 3 clears waiting_human + all 3 work human inbox items (2 ad-hoc + 1 project) and unlocks s_launch_rollout
         r3 = mod_d.run_scene(demo_dir, scene=3, locale="zh", render=False)
-        assert len(r3["resolved_inbox"]) == 1
+        assert len(r3["resolved_inbox"]) == 3
         assert store.read_board(step_id="s_launch_kv")["step"]["state"] == "done"
         assert store.read_board(step_id="s_launch_rollout")["step"]["state"] == "active"
         assert store.read_board(scope="work", for_agent="human")["inbox"] == []

@@ -52,7 +52,9 @@ def _format_countdown(due_str: str, today: date, is_zh: bool) -> tuple[str, str]
     delta = (d - today).days
     if delta == 0:
         return mmdd, ("今日" if is_zh else "Today")
-    if delta > 0:
+    if delta == 1:
+        return mmdd, ("明日" if is_zh else "in 1d")
+    if delta > 1:
         return mmdd, (f"{delta} 天后" if is_zh else f"in {delta}d")
     return mmdd, (f"超 {-delta} 天" if is_zh else f"+{-delta}d late")
 
@@ -160,25 +162,25 @@ def build_e1001_html(board: dict[str, Any], *, now_dt: datetime | None = None, l
         all_work.append({**p, "derived_status": derived, "status": derived})
     all_work.sort(key=project_sort_key)
 
-    left_projects = all_work[:4]
+    right_projects = all_work[:4]
     all_work_ids = {p["id"] for p in all_work}
-    count = len(left_projects)
-    idx_map = {p["id"]: f"{i + 1:02d}" for i, p in enumerate(left_projects)}
+    count = len(right_projects)
+    idx_map = {p["id"]: f"{i + 1:02d}" for i, p in enumerate(right_projects)}
 
     def _badge(pid: str | None) -> str:
         if pid and pid in idx_map:
             return idx_map[pid]
         if pid and pid in all_work_ids:
             return "外" if is_zh else "+"
-        return "全" if is_zh else "*"
+        return "临" if is_zh else "·"
 
     cfg = board.get("config", {})
     header_title = (cfg.get("e1001_title") or "").strip() or ("工作总览" if is_zh else "Work Overview")
     max_rows = 3 if count <= 2 else 2
-    width_lim = 22.0 if count <= 2 else (23.5 if count == 3 else 25.0)
+    width_lim = 22.0 if count <= 2 else (23.0 if count == 3 else 24.0)
 
     proj_blocks: list[str] = []
-    for i, p in enumerate(left_projects):
+    for i, p in enumerate(right_projects):
         idx = f"{i + 1:02d}"
         st_key = p["derived_status"]
         st_cls = STATUS_CLASS.get(st_key, "active")
@@ -198,9 +200,53 @@ def build_e1001_html(board: dict[str, Any], *, now_dt: datetime | None = None, l
     if not proj_blocks:
         proj_blocks.append(f'<div class="empty-state">{"当前无在途工作项目" if is_zh else "No active work projects"}</div>')
 
-    # Right-top timeline across ALL work projects
+    # Top-left human actions across ALL work projects + standalone work ad-hoc todos
+    actions: list[dict[str, Any]] = []
+    seen_a: set[tuple[str, str]] = set()
+    for p in all_work:
+        for s in p.get("steps", []):
+            if s.get("state") == "waiting_human":
+                txt = (s.get("human_action") or s.get("text") or "").strip()
+                if txt and (p["id"], txt) not in seen_a:
+                    seen_a.add((p["id"], txt))
+                    actions.append(
+                        {
+                            "project_id": p["id"],
+                            "text": txt,
+                            "p0": True,
+                            "tier": 0,
+                            "due": str(s.get("due_date") or "9999-99-99"),
+                            "ts": str(s.get("updated_at") or ""),
+                        }
+                    )
+    for it in board.get("inbox", []):
+        if it.get("to_agent") == "human" and it.get("scope") == "work":
+            txt = (it.get("text") or "").strip()
+            k = (str(it.get("project_id") or ""), txt)
+            if txt and k not in seen_a:
+                seen_a.add(k)
+                is_p0 = it.get("priority") == "p0"
+                actions.append(
+                    {
+                        "project_id": it.get("project_id") or None,
+                        "text": txt,
+                        "p0": is_p0,
+                        "tier": 1 if is_p0 else 2,
+                        "due": str(it.get("due_date") or "9999-99-99"),
+                        "ts": str(it.get("created_at") or ""),
+                    }
+                )
+    actions.sort(key=lambda a: (a["tier"], a["due"], a["ts"]))
+    act_rows = "".join(
+        f'<div class="act-row{" p0" if a["p0"] else ""}"><span class="idx-badge{" p0" if a["p0"] else ""}">{_esc(_badge(a["project_id"]))}</span>'
+        f'<span class="act-txt">{_esc(truncate_visual_width(a["text"], 16.0))}</span></div>'
+        for a in actions[:4]
+    ) or f'<div class="act-empty">{"当前无待拍板或待办项" if is_zh else "No pending human actions"}</div>'
+
+    # Bottom-left upcoming timeline across ALL work projects + dated standalone work human inbox
     sched: list[dict[str, Any]] = []
     seen_s: set[str] = set()
+    seen_s_sig: set[tuple[str, str, str]] = set()
     for item, fb_pid in [(m, m.get("project_id", "")) for m in board.get("milestones", [])] + [
         (s, p["id"]) for p in all_work for s in p.get("steps", [])
     ]:
@@ -212,53 +258,76 @@ def build_e1001_html(board: dict[str, Any], *, now_dt: datetime | None = None, l
             except ValueError:
                 continue
             sid = str(item.get("id") or f"{pid}:{eff}")
+            lbl = (item.get("human_action") or item.get("text") or "").strip()
             if sid not in seen_s:
                 seen_s.add(sid)
-                sched.append({**item, "project_id": pid, "_eff": eff, "_lbl": (item.get("human_action") or item.get("text") or "").strip()})
-    sched.sort(key=lambda m: (m["_eff"], step_priority_rank(m.get("priority")), m.get("sort_order", 50), str(m.get("id") or "")))
-    dl_html = ""
+                seen_s_sig.add((str(pid or ""), lbl, eff))
+                sched.append(
+                    {
+                        **item,
+                        "project_id": pid,
+                        "_eff": eff,
+                        "_lbl": lbl,
+                        "_prio": step_priority_rank(item.get("priority")),
+                        "_src": 0,
+                    }
+                )
+    for it in board.get("inbox", []):
+        if it.get("to_agent") != "human" or it.get("scope") != "work":
+            continue
+        eff = str(it.get("due_date") or "").strip()[:10]
+        if not eff:
+            continue
+        try:
+            date.fromisoformat(eff)
+        except ValueError:
+            continue
+        pid = it.get("project_id") or None
+        if pid and pid not in all_work_ids:
+            continue
+        lbl = (it.get("text") or "").strip()
+        sig = (str(pid or ""), lbl, eff)
+        if not lbl or sig in seen_s_sig:
+            continue
+        seen_s_sig.add(sig)
+        inb_prio = 0 if it.get("priority") == "p0" else (2 if it.get("priority") == "low" else 1)
+        sched.append(
+            {
+                "id": f"inbox:{it.get('id') or lbl}",
+                "project_id": pid,
+                "sort_order": 50,
+                "_eff": eff,
+                "_lbl": lbl,
+                "_prio": inb_prio,
+                "_src": 1,
+            }
+        )
+    sched.sort(key=lambda m: (m["_eff"], m["_prio"], m["_src"], m.get("sort_order", 50), str(m.get("id") or "")))
+    dl_eyebrow = "近期日程" if is_zh else "Upcoming"
     if sched:
         h = sched[0]
         h_mmdd, h_cd = _format_countdown(h["_eff"], today, is_zh)
         l2 = "".join(
             f'<div class="dl-l2-row"><span>{_esc(_format_countdown(m["_eff"], today, is_zh)[0])}</span>'
             f'<span class="dl-l2-badge">{_esc(_badge(m.get("project_id")))}</span>'
-            f'<span class="dl-l2-title">{_esc(truncate_visual_width(m["_lbl"], 13.5))}</span>'
-            f'<span>{_esc(_format_countdown(m["_eff"], today, is_zh)[1])}</span></div>'
-            for m in sched[1:3]
+            f'<span class="dl-l2-title">{_esc(truncate_visual_width(m["_lbl"], 12.2))}</span>'
+            f'<span class="dl-l2-cd">{_esc(_format_countdown(m["_eff"], today, is_zh)[1])}</span></div>'
+            for m in sched[1:4]
         )
         dl_html = (
-            f'<div class="dl-zone"><div class="dl-l1-top"><span class="dl-big-date">{_esc(h_mmdd)}</span>'
+            f'<div class="dl-zone"><div class="zone-eyebrow">{_esc(dl_eyebrow)}</div>'
+            f'<div class="dl-l1-top"><span class="dl-big-date">{_esc(h_mmdd)}</span>'
             f'<span class="dl-cd-pill">{_esc(h_cd)}</span></div>'
             f'<div class="dl-l1-event"><span class="idx-badge">{_esc(_badge(h.get("project_id")))}</span>'
-            f'<span class="dl-l1-title">{_esc(truncate_visual_width(h["_lbl"], 16.5))}</span></div>'
+            f'<span class="dl-l1-title">{_esc(truncate_visual_width(h["_lbl"], 15.8))}</span></div>'
             + (f'<div class="dl-l2-list">{l2}</div>' if l2 else "")
             + "</div>"
         )
-
-    # Right-bottom human actions across ALL work projects (waiting_human pinned as p0)
-    actions: list[dict[str, Any]] = []
-    seen_a: set[tuple[str, str]] = set()
-    for p in all_work:
-        for s in p.get("steps", []):
-            if s.get("state") == "waiting_human":
-                txt = (s.get("human_action") or s.get("text") or "").strip()
-                if txt and (p["id"], txt) not in seen_a:
-                    seen_a.add((p["id"], txt))
-                    actions.append({"project_id": p["id"], "text": txt, "p0": True, "ts": str(s.get("updated_at") or "")})
-    for it in board.get("inbox", []):
-        if it.get("to_agent") == "human" and it.get("scope") == "work":
-            txt = (it.get("text") or "").strip()
-            k = (str(it.get("project_id") or ""), txt)
-            if txt and k not in seen_a:
-                seen_a.add(k)
-                actions.append({"project_id": it.get("project_id"), "text": txt, "p0": it.get("priority") == "p0", "ts": str(it.get("created_at") or "")})
-    actions.sort(key=lambda a: (0 if a["p0"] else 1, a["ts"]))
-    act_rows = "".join(
-        f'<div class="act-row{" p0" if a["p0"] else ""}"><span class="idx-badge{" p0" if a["p0"] else ""}">{_esc(_badge(a["project_id"]))}</span>'
-        f'<span class="act-txt">{_esc(truncate_visual_width(a["text"], 16.5))}</span></div>'
-        for a in actions[:3]
-    ) or f'<div class="act-empty">{"当前无待拍板或待办项" if is_zh else "No pending human actions"}</div>'
+    else:
+        dl_html = (
+            f'<div class="dl-zone"><div class="zone-eyebrow">{_esc(dl_eyebrow)}</div>'
+            f'<div class="act-empty">{"近期无截止日程" if is_zh else "No upcoming dates"}</div></div>'
+        )
 
     return f"""<!doctype html><html><head><meta charset="utf-8"><style>
 *{{box-sizing:border-box;margin:0;padding:0}}
@@ -266,8 +335,22 @@ html,body{{width:800px;height:480px;overflow:hidden;background:#FFF;color:#000;f
 .canvas{{width:800px;height:480px;padding:18px 24px 16px;display:flex;flex-direction:column}}
 .masthead{{height:42px;padding-bottom:11px;border-bottom:2.5px solid #000;display:flex;align-items:baseline;justify-content:space-between}}
 .mh-title{{font-size:24px;line-height:1}}.mh-right{{display:flex;gap:8px;align-items:baseline}}.mh-date{{font-size:20px}}.mh-day{{font-size:16px}}
-.workspace{{flex:1;display:grid;grid-template-columns:448px 1fr;border-bottom:2.5px solid #000;min-height:0}}
+.workspace{{flex:1;display:grid;grid-template-columns:302px 1fr;border-bottom:2.5px solid #000;min-height:0}}
 .left{{padding-right:18px;border-right:1.5px solid #555;display:flex;flex-direction:column;min-height:0}}
+.zone-eyebrow{{font-size:13.5px;color:#555;margin-bottom:9px;letter-spacing:0.02em}}
+.act-zone{{flex:1;padding:12px 0 11px;display:flex;flex-direction:column;min-height:0}}
+.act-eyebrow{{font-size:14px;margin-bottom:10px}}.act-list{{display:flex;flex-direction:column;gap:10px}}
+.act-row{{display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:center}}
+.idx-badge{{width:26px;height:22px;border:1.5px solid #000;display:flex;align-items:center;justify-content:center;font-size:13px}}
+.idx-badge.p0{{background:#000;color:#FFF}}.act-txt{{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.dl-zone{{flex-shrink:0;padding:11px 0 10px;border-top:1.5px solid #000}}.dl-l1-top{{display:flex;align-items:center;justify-content:space-between}}
+.dl-big-date{{font-size:34px;line-height:1}}.dl-cd-pill{{border:2px solid #000;font-size:13.5px;padding:2px 8px}}
+.dl-l1-event{{margin-top:8px;display:flex;align-items:center;gap:8px}}.dl-l1-title{{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
+.dl-l2-list{{margin-top:9px;padding-top:7px;border-top:1.5px solid #AAA;display:flex;flex-direction:column;gap:5px}}
+.dl-l2-row{{display:grid;grid-template-columns:38px 22px 1fr auto;gap:4px;align-items:center;font-size:13px}}
+.dl-l2-badge{{width:22px;height:17px;border:1.5px solid #000;font-size:11px;display:flex;align-items:center;justify-content:center}}
+.dl-l2-title{{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}.dl-l2-cd{{white-space:nowrap}}
+.right{{padding-left:18px;display:flex;flex-direction:column;min-height:0}}
 .proj{{flex:1;padding:12px 0;border-bottom:1.5px solid #AAA;display:flex;flex-direction:column;justify-content:center}}
 .proj:last-child{{border-bottom:none}}.proj-grid{{display:grid;grid-template-columns:28px 1fr;align-items:start}}
 .proj-num{{font-size:15px;padding-top:3px}}.proj-body{{min-width:0}}
@@ -279,22 +362,10 @@ html,body{{width:800px;height:480px;overflow:hidden;background:#FFF;color:#000;f
 .steps{{display:flex;flex-direction:column;gap:8px}}.step{{display:grid;grid-template-columns:20px 1fr;align-items:center}}
 .step-txt{{font-size:15.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .step.done .step-txt,.step.next .step-txt{{color:#555}}.p0-tag{{display:inline-block;background:#000;color:#FFF;font-size:10.5px;line-height:14px;padding:0 3px;margin-right:4px}}
-.right{{padding-left:18px;display:flex;flex-direction:column;min-height:0}}
-.dl-zone{{padding:14px 0 13px;border-bottom:1.5px solid #000}}.dl-l1-top{{display:flex;align-items:center;justify-content:space-between}}
-.dl-big-date{{font-size:38px;line-height:1}}.dl-cd-pill{{border:2px solid #000;font-size:14px;padding:3px 9px}}
-.dl-l1-event{{margin-top:10px;display:flex;align-items:center;gap:8px}}.dl-l1-title{{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.dl-l2-list{{margin-top:10px;padding-top:8px;border-top:1.5px solid #AAA;display:flex;flex-direction:column;gap:6px}}
-.dl-l2-row{{display:grid;grid-template-columns:38px 22px 1fr auto;gap:4px;align-items:center;font-size:13px}}
-.dl-l2-badge{{width:22px;height:17px;border:1.5px solid #000;font-size:11px;display:flex;align-items:center;justify-content:center}}
-.dl-l2-title{{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
-.act-zone{{flex:1;padding:14px 0 10px}}.act-eyebrow{{font-size:14px;margin-bottom:12px}}.act-list{{display:flex;flex-direction:column;gap:14px}}
-.act-row{{display:grid;grid-template-columns:26px 1fr;gap:10px;align-items:center}}
-.idx-badge{{width:26px;height:22px;border:1.5px solid #000;display:flex;align-items:center;justify-content:center;font-size:13px}}
-.idx-badge.p0{{background:#000;color:#FFF}}.act-txt{{font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}
 .act-empty,.empty-state{{color:#555;font-size:15px}}
 </style></head><body><div class="canvas">
 <div class="masthead"><div class="mh-title">{_esc(header_title)}</div><div class="mh-right"><span class="mh-date">{_esc(date_str)}</span><span class="mh-day">{_esc(day_str)}</span></div></div>
-<div class="workspace"><div class="left">{''.join(proj_blocks)}</div><div class="right">{dl_html}<div class="act-zone"><div class="act-eyebrow">{"本人待办" if is_zh else "Human Actions"}</div><div class="act-list">{act_rows}</div></div></div></div>
+<div class="workspace"><div class="left"><div class="act-zone"><div class="act-eyebrow">{"本人待办" if is_zh else "Human Actions"}</div><div class="act-list">{act_rows}</div></div>{dl_html}</div><div class="right">{''.join(proj_blocks)}</div></div>
 </div></body></html>"""
 
 

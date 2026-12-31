@@ -178,10 +178,13 @@ def create_mcp_server(base_dir: Path | str | None = None, *, store: BoardStore |
         priority: Literal["p0", "normal"] = "normal",
         from_agent: str = "agent",
         artifact_ref: str = "",
+        due_date: str = "",
         idempotency_key: str = "",
     ) -> str:
-        """Post an async handoff/blocker/review to an agent or an urgent action/decision to `'human'`.
+        """Post an async handoff/blocker/review to an agent, or a human action/decision/ad-hoc todo to `'human'`.
 
+        - Standalone ad-hoc human todo: set `to_agent='human'`, omit `project_id`, and pass explicit `scope`
+          (and optional `due_date='YYYY-MM-DD'` to appear in the upcoming schedule alongside project milestones).
         - Privacy lock: inherits scope from `project_id`; if `project_id` is omitted, explicit `scope` is mandatory.
         - Work compact guard: when `to_agent='human'` and `scope='work'`, `text` must be single-line action-first (`<=16` visual width, no `[...]` prefix).
         """
@@ -196,6 +199,7 @@ def create_mcp_server(base_dir: Path | str | None = None, *, store: BoardStore |
                     priority=priority,
                     from_agent=from_agent,
                     artifact_ref=artifact_ref,
+                    due_date=due_date or None,
                     idempotency_key=idempotency_key,
                 )
             )

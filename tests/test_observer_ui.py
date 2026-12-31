@@ -79,6 +79,16 @@ def _seed(tmp_path: Path) -> tuple[BoardStore, EventBus]:
         from_agent="agent:dev",
         artifact_ref="<b>unsafe-ref</b>",
     )
+    store.post_inbox(
+        to_agent="human",
+        text="Submit travel receipts",
+        kind="action",
+        project_id=None,
+        scope="work",
+        priority="p0",
+        due_date="2027-01-05",
+        from_agent="agent:assistant",
+    )
     return store, bus
 
 
@@ -131,7 +141,8 @@ def test_observer_http_405_xss_escaping_copy_context_age_and_sse(tmp_path: Path)
             st, hdrs, body = _req(host, port, verb, "/api/board")
             assert st == 405 and hdrs.get("Allow") == "GET, HEAD" and json.loads(body)["ok"] is False
 
-        # /api/board returns lean payload with age_label, unmet_dep_details, review_tier, zero inline specs
+        # /api/board returns lean payload with age_label, unmet_dep_details, review_tier, zero inline specs,
+        # and merges standalone dated human inbox into milestones without creating a fake project
         st, hdrs, body = _req(host, port, "GET", "/api/board")
         assert st == 200 and hdrs.get("X-Frame-Options") == "DENY"
         data = json.loads(body)
@@ -142,6 +153,12 @@ def test_observer_http_405_xss_escaping_copy_context_age_and_sse(tmp_path: Path)
         assert locked["unmet_dep_details"] == [{"id": "s_pre", "state": "blocked"}]
         assert locked["review_tier"] == "l2"
         assert data["waiting_human"][0]["age_label"]
+        adhoc_ms = next(m for m in data["milestones"] if m["source"] == "inbox")
+        assert adhoc_ms["text"] == "Submit travel receipts"
+        assert adhoc_ms["due_date"] == "2027-01-05"
+        assert adhoc_ms["step_id"] is None and adhoc_ms["is_adhoc"] is True
+        # Earlier ad-hoc due_date (2027-01-05) sorts before project milestone (2027-01-10)
+        assert data["milestones"][0]["source"] == "inbox"
 
         # 304 Not Modified on matching fp
         assert _req(host, port, "GET", f"/api/board?fp={data['fp']}")[0] == 304
@@ -168,6 +185,10 @@ def test_observer_http_405_xss_escaping_copy_context_age_and_sse(tmp_path: Path)
         assert "Copy Context" in html_str and 'data-copy-step-id="s_wh"' in html_str
         assert 'id="detail-drawer"' in html_str and "After Run bench" in html_str
         assert 'join("\\n")' in html_str  # ensure raw JS escape stays valid
+        # Unified left-to-right visual priority: Left (col-side: actions + schedule) precedes Right (col-main: projects)
+        assert html_str.index('class="col-side"') < html_str.index('id="projects-col"')
+        assert "Ad-hoc" in html_str and "Submit travel receipts" in html_str
+        assert 'class="m-row is-static"' in html_str
         # Machine clutter kept off main view (moved into on-demand drawer)
         assert "kpi-strip" not in html_str and "s_pre(blocked)" not in html_str
         assert "<script>x</script>" not in html_str and "&lt;script&gt;x&lt;/script&gt;" in html_str

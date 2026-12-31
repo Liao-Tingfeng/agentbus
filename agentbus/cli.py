@@ -74,6 +74,7 @@ def _compact_board(board: dict[str, Any]) -> dict[str, Any]:
                 "priority": i["priority"],
                 "status": i.get("status", "open"),
                 "text": i["text"],
+                "due_date": i.get("due_date"),
                 "created_at": i.get("created_at", ""),
             }
             for i in board.get("inbox", [])
@@ -356,6 +357,7 @@ def cmd_post_inbox(args: argparse.Namespace) -> dict[str, Any]:
         priority=args.priority,
         from_agent=args.from_agent,
         artifact_ref=args.artifact_ref,
+        due_date=args.due_date or None,
         idempotency_key=args.idem,
     )
     dedup = bool(res.get("deduplicated"))
@@ -513,6 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_post.add_argument("--priority", default="normal")
     sp_post.add_argument("--from-agent", default="agent")
     sp_post.add_argument("--artifact-ref", default="")
+    sp_post.add_argument("--due-date", default="")
     sp_post.add_argument("--idem", default="")
     sp_post.add_argument("--dedupe-open-text", action="store_true")
     sp_post.add_argument("--allow-unknown-project", action="store_true")

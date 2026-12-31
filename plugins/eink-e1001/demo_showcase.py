@@ -43,30 +43,29 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
     today = date.today()
     d_tomorrow = (today + timedelta(days=1)).isoformat()
     d_2d = (today + timedelta(days=2)).isoformat()
+    d_3d = (today + timedelta(days=3)).isoformat()
+    d_4d = (today + timedelta(days=4)).isoformat()
     d_5d = (today + timedelta(days=5)).isoformat()
     d_9d = (today + timedelta(days=9)).isoformat()
 
     store.set_config("e1001_title", "工作总览" if is_zh else "Work Overview")
 
+    # Right column holds ONLY real multi-step projects; standalone chores live in human inbox with due_date!
     if is_zh:
         projects = [
             ("p_launch", "新年促销上线", "项目推进", "work", 10, "跨部门活动联调、主视觉拍板与灰度上线排期"),
-            ("p_admin", "团队行政与考核", "填表提交", "work", 20, "季度绩效自评、月度报销与部门周报等日常行政"),
-            ("p_app24", "App 2.4 发布", "研发协作", "work", 30, "核心登录压测复核、灰度包验收与线上缺陷收敛"),
-            ("p_dash", "客户看板改版", "数据产品", "work", 40, "梳理新版转化漏斗与留存核心口径"),
-            ("p_bills", "账单与缴费", "生活杂务", "personal", 50, "AI 已帮你核对账单周期与缴费入口，到期前自动提醒确认"),
-            ("p_life", "居家采购与快递", "日常生活", "personal", 60, "随口告诉 AI 缺什么，自动比价加清单并跟踪快递取件"),
-            ("p_weekend", "周末聚餐与出行", "生活安排", "personal", 70, "AI 已提前查好天气、备选餐厅与洗牙档期，等你拍板"),
+            ("p_app24", "App 2.4 发布", "研发协作", "work", 20, "核心登录压测复核、灰度包验收与线上缺陷收敛"),
+            ("p_dash", "客户看板改版", "数据产品", "work", 30, "梳理新版转化漏斗与留存核心口径"),
+            ("p_bills", "家里账单与缴费", "生活杂务", "personal", 50, "AI 已帮你核对账单周期与缴费入口，到期前自动提醒确认"),
+            ("p_weekend", "周末聚餐与出行", "生活安排", "personal", 60, "AI 已提前查好天气、备选餐厅与洗牙档期，等你拍板"),
         ]
     else:
         projects = [
             ("p_launch", "Spring Promo Launch", "Campaign", "work", 10, "Cross-team promo launch, key visual sign-off, and rollout prep"),
-            ("p_admin", "Admin & Reviews", "Ops & Forms", "work", 20, "Quarterly self-review form, expense report, and weekly digest"),
-            ("p_app24", "App 2.4 Release", "Engineering", "work", 30, "Auth load-test audit, beta build rollout, and UI bug fixes"),
-            ("p_dash", "Analytics Refresh", "Data UI", "work", 40, "Redefine core conversion funnel and retention metrics"),
+            ("p_app24", "App 2.4 Release", "Engineering", "work", 20, "Auth load-test audit, beta build rollout, and UI bug fixes"),
+            ("p_dash", "Analytics Refresh", "Data UI", "work", 30, "Redefine core conversion funnel and retention metrics"),
             ("p_bills", "Bills & Renewals", "Home Admin", "personal", 50, "AI tracks billing cycles and renewal links, nudging you before due dates"),
-            ("p_life", "Groceries & Parcels", "Daily Todo", "personal", 60, "Tell AI what's running low—it builds your cart and tracks locker pickups"),
-            ("p_weekend", "Weekend & Errands", "Life Plans", "personal", 70, "AI checked forecast, shortlisted dinner spots, and looked up clinic slots"),
+            ("p_weekend", "Weekend & Errands", "Life Plans", "personal", 60, "AI checked forecast, shortlisted dinner spots, and looked up clinic slots"),
         ]
 
     for pid, name, track, scope, prio, goal in projects:
@@ -103,8 +102,8 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             priority="p1",
             review_tier="l0",
             owner="agent:pm",
-            due_date=d_2d,
-            text="周五 15:00 跨部门上线评审会",
+            due_date=d_3d,
+            text="15:00 跨部门上线评审会",
             spec="对齐运营、前端、客服三方值班表与回滚预案，会议纪要同步项目群。",
             actor="agent:pm",
         )
@@ -133,44 +132,7 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             actor="agent:backend",
         )
 
-        # 2. Work: Forms & team admin (waiting_human + active form + done)
-        store.upsert_step(
-            id="s_admin_exp",
-            project_id="p_admin",
-            state="waiting_human",
-            priority="p1",
-            review_tier="l0",
-            owner="human",
-            text="提交 12 月差旅报销单",
-            human_action="提交12月差旅报销单",
-            due_date=d_tomorrow,
-            spec="机票与酒店电子发票已自动归集到报销草稿箱，核对金额无误后点击提交财务审批。",
-            actor="agent:assistant",
-        )
-        store.upsert_step(
-            id="s_admin_perf",
-            project_id="p_admin",
-            state="active",
-            priority="p0",
-            review_tier="l0",
-            owner="agent:assistant",
-            due_date=d_5d,
-            text="填写 Q4 绩效自评表",
-            spec="已按本季度交付记录整理好初稿要点，待补充 2 项跨团队协同成果后提交系统。",
-            actor="agent:assistant",
-        )
-        store.upsert_step(
-            id="s_admin_weekly",
-            project_id="p_admin",
-            state="done",
-            priority="p1",
-            owner="agent:assistant",
-            text="汇总发送本周部门周报",
-            spec="已汇总各条线里程碑与下周计划并同步至团队文档。",
-            actor="agent:assistant",
-        )
-
-        # 3. Work: App 2.4 release (L2 review + dep-locked + done)
+        # 2. Work: App 2.4 release (L2 review + dep-locked + done)
         store.upsert_step(
             id="s_app_audit",
             project_id="p_app24",
@@ -207,7 +169,7 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             actor="agent:mobile",
         )
 
-        # 4. Work: Planned dashboard project
+        # 3. Work: Planned dashboard project
         store.upsert_step(
             id="s_dash_funnel",
             project_id="p_dash",
@@ -221,7 +183,7 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             actor="agent:hq",
         )
 
-        # 5. Personal: Bills & home admin (NEVER shown on office E1001!)
+        # 4. Personal: Bills & home admin (NEVER shown on office E1001!)
         store.upsert_step(
             id="s_bill_tel",
             project_id="p_bills",
@@ -258,42 +220,7 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             actor="agent:life",
         )
 
-        # 6. Personal: Shopping & parcels (AI compares prices & tracks locker)
-        store.upsert_step(
-            id="s_life_shop",
-            project_id="p_life",
-            state="active",
-            priority="p1",
-            review_tier="l0",
-            owner="agent:life",
-            text="AI 比价加购猫粮、抽纸和出差折叠伞",
-            spec="【你随口说猫粮快没了、下周出差有雨】AI 自动记录并按历史常买品牌比价，已将 3 件商品加入待结算清单。",
-            actor="agent:life",
-        )
-        store.upsert_step(
-            id="s_life_pkg",
-            project_id="p_life",
-            state="planned",
-            priority="p1",
-            review_tier="l0",
-            owner="human",
-            due_date=d_tomorrow,
-            text="下班顺路去丰巢取羽绒服快递",
-            spec="【取件码已自动归档】快递柜超 18 小时开始计费，明晚 8 点前顺路取走即可。",
-            actor="agent:life",
-        )
-        store.upsert_step(
-            id="s_life_book",
-            project_id="p_life",
-            state="done",
-            priority="p1",
-            owner="human",
-            text="归还图书馆到期的 2 本借阅书籍",
-            spec="已在一楼自助机扫码归还，借阅记录清零。",
-            actor="human",
-        )
-
-        # 7. Personal: Weekend dinner & errands (AI preps options -> you pick!)
+        # 5. Personal: Weekend dinner & errands (AI preps options -> you pick!)
         store.upsert_step(
             id="s_wk_dinner",
             project_id="p_weekend",
@@ -321,7 +248,30 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             actor="agent:life",
         )
 
-        # Work & Personal human inbox items
+        # Standalone ad-hoc work human todos (project_id=None -> NEVER clutter right projects column, appear in actions + schedule!)
+        store.post_inbox(
+            to_agent="human",
+            from_agent="agent:assistant",
+            project_id=None,
+            scope="work",
+            kind="action",
+            priority="p0",
+            due_date=d_tomorrow,
+            text="提交12月差旅报销单",
+            idempotency_key="demo:inbox:travel_exp",
+        )
+        store.post_inbox(
+            to_agent="human",
+            from_agent="agent:assistant",
+            project_id=None,
+            scope="work",
+            kind="action",
+            priority="normal",
+            due_date=d_4d,
+            text="填完Q4绩效自评表",
+            idempotency_key="demo:inbox:q4_self_review",
+        )
+        # Project-linked work inbox
         store.post_inbox(
             to_agent="human",
             from_agent="agent:ops",
@@ -332,13 +282,26 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             text="给新入职同学批仓库权限",
             idempotency_key="demo:inbox:repo_perm",
         )
+        # Standalone ad-hoc personal human todos (NEVER shown on E1001!)
         store.post_inbox(
             to_agent="human",
             from_agent="agent:life",
-            project_id="p_life",
+            project_id=None,
+            scope="personal",
+            kind="action",
+            priority="p0",
+            due_date=d_tomorrow,
+            text="下班去丰巢取羽绒服快递",
+            idempotency_key="demo:inbox:parcel_locker",
+        )
+        store.post_inbox(
+            to_agent="human",
+            from_agent="agent:life",
+            project_id=None,
             scope="personal",
             kind="action",
             priority="normal",
+            due_date=d_2d,
             text="确认猫粮和折叠伞购物车并下单",
             idempotency_key="demo:inbox:cart_checkout",
         )
@@ -363,8 +326,8 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             priority="p1",
             review_tier="l0",
             owner="agent:pm",
-            due_date=d_2d,
-            text="Fri 15:00 launch review meeting",
+            due_date=d_3d,
+            text="15:00 launch review meeting",
             spec="Align engineering, ops, and support on on-call roster and rollback checklist.",
             actor="agent:pm",
         )
@@ -391,41 +354,6 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             artifact_ref="pr:#412",
             spec="Idempotency and peak load tests passed across staging.",
             actor="agent:backend",
-        )
-        store.upsert_step(
-            id="s_admin_exp",
-            project_id="p_admin",
-            state="waiting_human",
-            priority="p1",
-            review_tier="l0",
-            owner="human",
-            text="Submit Dec travel expense form",
-            human_action="Submit travel expenses",
-            due_date=d_tomorrow,
-            spec="Flight and hotel receipts are attached in draft; verify totals and submit to finance.",
-            actor="agent:assistant",
-        )
-        store.upsert_step(
-            id="s_admin_perf",
-            project_id="p_admin",
-            state="active",
-            priority="p0",
-            review_tier="l0",
-            owner="agent:assistant",
-            due_date=d_5d,
-            text="Complete Q4 self-review form",
-            spec="Drafted bullet points from quarterly deliveries; add 2 cross-team highlights before submission.",
-            actor="agent:assistant",
-        )
-        store.upsert_step(
-            id="s_admin_weekly",
-            project_id="p_admin",
-            state="done",
-            priority="p1",
-            owner="agent:assistant",
-            text="Send weekly team summary",
-            spec="Compiled milestone updates and shared in team workspace.",
-            actor="agent:assistant",
         )
         store.upsert_step(
             id="s_app_audit",
@@ -510,39 +438,6 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
             actor="agent:life",
         )
         store.upsert_step(
-            id="s_life_shop",
-            project_id="p_life",
-            state="active",
-            priority="p1",
-            review_tier="l0",
-            owner="agent:life",
-            text="AI price-checking cat food, tissues & umbrella",
-            spec="Recorded from chat; AI compared usual brands and prepared a 3-item cart.",
-            actor="agent:life",
-        )
-        store.upsert_step(
-            id="s_life_pkg",
-            project_id="p_life",
-            state="planned",
-            priority="p1",
-            review_tier="l0",
-            owner="human",
-            due_date=d_tomorrow,
-            text="Pick up winter coat from parcel locker",
-            spec="Pick up before 8pm tomorrow to avoid locker storage fee.",
-            actor="agent:life",
-        )
-        store.upsert_step(
-            id="s_life_book",
-            project_id="p_life",
-            state="done",
-            priority="p1",
-            owner="human",
-            text="Return 2 overdue library books",
-            spec="Dropped off at self-return kiosk.",
-            actor="human",
-        )
-        store.upsert_step(
             id="s_wk_dinner",
             project_id="p_weekend",
             state="waiting_human",
@@ -570,26 +465,60 @@ def _seed_scene_1(store: BoardStore, *, locale: str) -> dict[str, Any]:
         )
         store.post_inbox(
             to_agent="human",
+            from_agent="agent:assistant",
+            project_id=None,
+            scope="work",
+            kind="action",
+            priority="p0",
+            due_date=d_tomorrow,
+            text="Submit Dec travel expenses",
+            idempotency_key="demo:inbox:travel_exp",
+        )
+        store.post_inbox(
+            to_agent="human",
+            from_agent="agent:assistant",
+            project_id=None,
+            scope="work",
+            kind="action",
+            priority="normal",
+            due_date=d_4d,
+            text="Complete Q4 self-review",
+            idempotency_key="demo:inbox:q4_self_review",
+        )
+        store.post_inbox(
+            to_agent="human",
             from_agent="agent:ops",
             project_id="p_app24",
             scope="work",
             kind="action",
             priority="normal",
-            text="Approve repo access for new hire",
+            text="Approve repo access for hire",
             idempotency_key="demo:inbox:repo_perm",
         )
         store.post_inbox(
             to_agent="human",
             from_agent="agent:life",
-            project_id="p_life",
+            project_id=None,
+            scope="personal",
+            kind="action",
+            priority="p0",
+            due_date=d_tomorrow,
+            text="Pick up coat from parcel locker",
+            idempotency_key="demo:inbox:parcel_locker",
+        )
+        store.post_inbox(
+            to_agent="human",
+            from_agent="agent:life",
+            project_id=None,
             scope="personal",
             kind="action",
             priority="normal",
+            due_date=d_2d,
             text="Review AI cart for cat food & umbrella",
             idempotency_key="demo:inbox:cart_checkout",
         )
 
-    return {"scene": 1, "summary": "Seeded 4 everyday work projects + 2 personal life projects (privacy-locked from E1001)"}
+    return {"scene": 1, "summary": "Seeded 3 real work projects + 2 personal themes + standalone dated ad-hoc todos"}
 
 
 def _apply_scene_2(store: BoardStore) -> dict[str, Any]:
@@ -628,19 +557,12 @@ def _apply_scene_2(store: BoardStore) -> dict[str, Any]:
 
 
 def _apply_scene_3(store: BoardStore) -> dict[str, Any]:
-    # 1. Human approves key visual + clears work inbox
+    # 1. Human approves key visual + clears all work human inbox (including standalone ad-hoc todos)
     store.upsert_step(
         id="s_launch_kv",
         project_id="p_launch",
         state="done",
         artifact_ref="decision:option-a",
-        actor="human",
-    )
-    store.upsert_step(
-        id="s_admin_exp",
-        project_id="p_admin",
-        state="done",
-        artifact_ref="oa:exp-submitted",
         actor="human",
     )
     board = store.read_board(scope="work", for_agent="human")
@@ -658,8 +580,7 @@ def _apply_scene_3(store: BoardStore) -> dict[str, Any]:
         "resolved_inbox": resolved_inbox,
         "actions": [
             "human approved s_launch_kv -> unlocked s_launch_rollout (active)",
-            "human submitted s_admin_exp",
-            "work human inbox cleared",
+            "work human inbox (incl. standalone ad-hoc todos) cleared",
         ],
     }
 

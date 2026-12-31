@@ -89,6 +89,7 @@ _UI_STRINGS = {
         "no_milestones": "No upcoming dates",
         "needs_action": "Needs Your Attention",
         "no_actions": "Nothing waiting on you",
+        "adhoc": "Ad-hoc",
         "recent_done": "Done Today",
         "copy": "Copy",
         "copy_ctx": "Copy Context",
@@ -112,6 +113,7 @@ _UI_STRINGS = {
         "no_milestones": "近期没有截止日程",
         "needs_action": "需要你处理",
         "no_actions": "暂时没有需要你拍板的事",
+        "adhoc": "临时",
         "recent_done": "今天已完成",
         "copy": "复制",
         "copy_ctx": "复制详情",
@@ -279,7 +281,7 @@ def build_observer_payload(
         if sc in scope_counts:
             scope_counts[sc] += 1
         for st in p.get("steps", []):
-            step_title_map[st["id"]] = str(st.get("text") or st["id"])
+            step_title_map[st["id"]] = str(st.get("human_action") or st.get("text") or st["id"])
 
     board = (
         all_board
@@ -366,7 +368,18 @@ def build_observer_payload(
     waiting_human.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
     waiting_human.sort(key=lambda x: step_priority_rank(x.get("priority")))
 
-    inbox = list(board.get("inbox", []))
+    inbox: list[dict[str, Any]] = []
+    for it in board.get("inbox", []):
+        mmdd_i, cd_i, urg_i = _fmt_date_human(it.get("due_date"), today_local, loc)
+        inbox.append(
+            {
+                **it,
+                "date_mmdd": mmdd_i,
+                "date_label": cd_i,
+                "date_urgent": urg_i,
+                "is_adhoc": not bool(it.get("project_id")),
+            }
+        )
     counts["inbox_open"] = len(inbox)
     counts["inbox_human"] = sum(1 for x in inbox if x.get("to_agent") == "human")
 
@@ -391,13 +404,20 @@ def build_observer_payload(
     counts["recent_done_24h"] = len(recent_done)
 
     proj_name_map = {p["id"]: p["name"] for p in projects_out}
-    milestones = []
+    milestones_raw: list[dict[str, Any]] = []
+    seen_ms_sig: set[tuple[str, str, str]] = set()
     for m in board.get("milestones", []):
-        eff = m.get("due_date") or m.get("wake_at")
+        eff = str(m.get("due_date") or m.get("wake_at") or "").strip()
+        eff_day = eff[:10]
         mmdd, cd, is_urg = _fmt_date_human(eff, today_local, loc)
-        milestones.append(
+        lbl = str(m.get("human_action") or m.get("text") or "").strip()
+        seen_ms_sig.add((str(m.get("project_id") or ""), lbl, eff_day))
+        milestones_raw.append(
             {
                 "id": m["id"],
+                "step_id": m["id"],
+                "source": "step",
+                "is_adhoc": False,
                 "project_id": m["project_id"],
                 "project_name": proj_name_map.get(m["project_id"], m["project_id"]),
                 "state": m.get("state", ""),
@@ -411,8 +431,51 @@ def build_observer_payload(
                 "human_action": m.get("human_action", ""),
                 "is_ready": bool(m.get("is_ready", True)),
                 "has_spec": bool(m.get("has_spec", False)),
+                "_sort_day": eff_day or "9999-99-99",
+                "_prio": step_priority_rank(m.get("priority")),
+                "_src": 0,
             }
         )
+    for it in inbox:
+        if it.get("to_agent") != "human" or not it.get("due_date"):
+            continue
+        eff_day = str(it["due_date"]).strip()[:10]
+        pid = str(it.get("project_id") or "")
+        lbl = str(it.get("text") or "").strip()
+        if not lbl or (pid, lbl, eff_day) in seen_ms_sig:
+            continue
+        seen_ms_sig.add((pid, lbl, eff_day))
+        inb_prio = 0 if it.get("priority") == "p0" else (2 if it.get("priority") == "low" else 1)
+        milestones_raw.append(
+            {
+                "id": it["id"],
+                "step_id": None,
+                "source": "inbox",
+                "is_adhoc": not bool(pid),
+                "project_id": pid,
+                "project_name": proj_name_map.get(pid, "") if pid else "",
+                "scope": it.get("scope", ""),
+                "state": "inbox",
+                "priority": it.get("priority", "normal"),
+                "due_date": eff_day,
+                "wake_at": None,
+                "mmdd": it["date_mmdd"],
+                "countdown": it["date_label"],
+                "urgent": it["date_urgent"],
+                "text": lbl,
+                "human_action": "",
+                "is_ready": True,
+                "has_spec": False,
+                "_sort_day": eff_day,
+                "_prio": inb_prio,
+                "_src": 1,
+            }
+        )
+    milestones_raw.sort(key=lambda m: (m["_sort_day"], m["_prio"], m["_src"], str(m["id"])))
+    milestones = [
+        {k: v for k, v in m.items() if not k.startswith("_")}
+        for m in milestones_raw
+    ]
 
     today_pretty = (
         f"{today_local.month}月{today_local.day}日 {_WEEKDAYS_ZH[today_local.weekday()]}"
@@ -448,8 +511,10 @@ def _merge_human_actions(
     proj_name_map: dict[str, str],
     loc: str,
 ) -> list[dict[str, Any]]:
-    """Merge waiting_human steps (pinned top) + to_agent='human' open inbox, deduped."""
+    """Merge waiting_human steps (pinned top) + to_agent='human' open inbox (incl. standalone ad-hoc), deduped."""
     scope_labels = _SCOPE_LABELS[loc]
+    adhoc_lbl = _UI_STRINGS[loc]["adhoc"]
+    cur_scope = str(payload.get("scope") or "all")
     actions: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for w in payload.get("waiting_human", []):
@@ -478,14 +543,22 @@ def _merge_human_actions(
         if not txt or (pid, txt) in seen:
             continue
         seen.add((pid, txt))
-        sub = proj_name_map.get(pid, "") or scope_labels.get(str(it.get("scope") or ""), "")
+        sub_parts: list[str] = []
+        if pid and proj_name_map.get(pid):
+            sub_parts.append(proj_name_map[pid])
+        else:
+            sub_parts.append(adhoc_lbl)
+            if cur_scope == "all" and it.get("scope"):
+                sub_parts.append(scope_labels.get(str(it["scope"]), str(it["scope"])))
+        if it.get("date_label"):
+            sub_parts.append(str(it["date_label"]))
         actions.append(
             {
                 "kind": "inbox",
                 "text": txt,
-                "sub": sub,
+                "sub": " · ".join(x for x in sub_parts if x),
                 "artifact_ref": str(it.get("artifact_ref") or ""),
-                "urgent": False,
+                "urgent": it.get("priority") == "p0",
             }
         )
     return actions
@@ -632,18 +705,29 @@ def _render_ssr_body(payload: dict[str, Any]) -> str:
     else:
         act_body = f'<div class="soft-empty">{_e(t["no_actions"])}</div>'
 
-    # Right rail 2: Upcoming dates (clean, gentle, zero square number boxes)
+    # Left rail 2: Upcoming dates (projects + dated standalone ad-hoc human todos)
     milestones = payload.get("milestones", [])
     if milestones:
-        ms_rows = "".join(
-            f'<li class="m-row" role="button" tabindex="0" data-step-id="{_e(m["id"])}">'
-            f'<span class="m-date">{_e(m.get("mmdd", ""))}</span>'
-            f'<span class="m-txt">{_e(m.get("human_action") or m["text"])}</span>'
-            f'<span class="m-cd{" is-alert" if m.get("urgent") else ""}">{_e(m.get("countdown", ""))}</span>'
-            "</li>"
-            for m in milestones[:6]
-        )
-        ms_body = f'<ul class="m-list">{ms_rows}</ul>'
+        ms_items: list[str] = []
+        for m in milestones[:6]:
+            sid = m.get("step_id")
+            if sid:
+                ms_items.append(
+                    f'<li class="m-row" role="button" tabindex="0" data-step-id="{_e(sid)}">'
+                    f'<span class="m-date">{_e(m.get("mmdd", ""))}</span>'
+                    f'<span class="m-txt">{_e(m.get("human_action") or m["text"])}</span>'
+                    f'<span class="m-cd{" is-alert" if m.get("urgent") else ""}">{_e(m.get("countdown", ""))}</span>'
+                    "</li>"
+                )
+            else:
+                ms_items.append(
+                    '<li class="m-row is-static">'
+                    f'<span class="m-date">{_e(m.get("mmdd", ""))}</span>'
+                    f'<span class="m-txt">{_e(m["text"])}</span>'
+                    f'<span class="m-cd{" is-alert" if m.get("urgent") else ""}">{_e(m.get("countdown", ""))}</span>'
+                    "</li>"
+                )
+        ms_body = f'<ul class="m-list">{"".join(ms_items)}</ul>'
     else:
         ms_body = f'<div class="soft-empty">{_e(t["no_milestones"])}</div>'
 
@@ -678,7 +762,6 @@ def _render_ssr_body(payload: dict[str, Any]) -> str:
   </div>
 </header>
 <main class="layout">
-  <section class="col-main" id="projects-col">{projects_html}</section>
   <aside class="col-side">
     <section class="card rail-card">
       <div class="sec-hd"><span>{_e(t["needs_action"])}</span><span id="actions-cnt">{act_cnt}</span></div>
@@ -690,6 +773,7 @@ def _render_ssr_body(payload: dict[str, Any]) -> str:
     </section>
     <div id="recent-done-wrap">{done_section}</div>
   </aside>
+  <section class="col-main" id="projects-col">{projects_html}</section>
 </main>
 <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
 <aside class="drawer" id="detail-drawer" role="dialog" aria-modal="true" aria-hidden="true">
@@ -823,15 +907,15 @@ body {
 }
 .live-dot.stale { background: var(--alert); opacity: 0.85; }
 
-/* ── Main 2-column soft card layout ── */
+/* ── Main 2-column soft card layout: Left (for You: Actions + Schedule) -> Right (Projects) ── */
 .layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.68fr) minmax(320px, 1fr);
+  grid-template-columns: minmax(310px, 0.98fr) minmax(0, 1.68fr);
   gap: 22px;
   align-items: start;
 }
-.col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .col-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.col-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 
 .card {
   background: var(--surface);
@@ -999,7 +1083,7 @@ body {
   display: flex;
   align-items: flex-start;
   gap: 11px;
-  padding: 11px 10px;
+  padding: 9px 10px;
   margin: 0 -10px;
   border-radius: 9px;
   transition: background-color 0.14s ease;
@@ -1045,7 +1129,7 @@ body {
   grid-template-columns: 48px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
-  padding: 9px 10px;
+  padding: 7px 10px;
   margin: 0 -10px;
   border-radius: 9px;
   cursor: pointer;
@@ -1053,6 +1137,8 @@ body {
   outline: none;
 }
 .m-row:hover, .m-row:focus-visible { background: var(--surface-hover); }
+.m-row.is-static { cursor: default; }
+.m-row.is-static:hover { background: transparent; }
 .m-date {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
@@ -1310,6 +1396,7 @@ _OBSERVER_JS = r"""
     moreSteps: (n) => `还有 ${n} 项`,
     noMilestones: "近期没有截止日程",
     noActions: "暂时没有需要你拍板的事",
+    adhoc: "临时",
     recentDone: "今天已完成",
     copy: "复制",
     copyCtx: "复制详情",
@@ -1344,6 +1431,7 @@ _OBSERVER_JS = r"""
     moreSteps: (n) => `+${n} more`,
     noMilestones: "No upcoming dates",
     noActions: "Nothing waiting on you",
+    adhoc: "Ad-hoc",
     recentDone: "Done Today",
     copy: "Copy",
     copyCtx: "Copy Context",
@@ -1639,7 +1727,7 @@ _OBSERVER_JS = r"""
       }
     }
 
-    // Right rail 1: Needs Your Attention
+    // Left rail 1: Needs Your Attention (project waiting_human pinned + standalone ad-hoc human todos)
     const actBody = document.getElementById("actions-body");
     const actCnt = document.getElementById("actions-cnt");
     actBody.replaceChildren();
@@ -1663,8 +1751,15 @@ _OBSERVER_JS = r"""
       if (!txt || seen.has(k)) continue;
       seen.add(k);
       const copyPayload = txt + (it.artifact_ref ? `\nref: ${it.artifact_ref}` : "");
-      const sub = nameMap.get(pid) || TXT.scopes[it.scope] || "";
-      merged.push({ kind: "inb", copyPayload, text: txt, sub, urgent: false });
+      const subParts = [];
+      if (pid && nameMap.get(pid)) {
+        subParts.push(nameMap.get(pid));
+      } else {
+        subParts.push(TXT.adhoc);
+        if (currentScope === "all" && it.scope) subParts.push(TXT.scopes[it.scope] || it.scope);
+      }
+      if (it.date_label) subParts.push(it.date_label);
+      merged.push({ kind: "inb", copyPayload, text: txt, sub: subParts.filter(Boolean).join(" · "), urgent: it.priority === "p0" });
     }
     if (actCnt) {
       actCnt.replaceChildren();
@@ -1698,7 +1793,7 @@ _OBSERVER_JS = r"""
       actBody.append(ul);
     }
 
-    // Right rail 2: Upcoming
+    // Left rail 2: Upcoming (projects + dated standalone ad-hoc human todos)
     const msBody = document.getElementById("milestones-body");
     msBody.replaceChildren();
     const ms = data.milestones || [];
@@ -1707,10 +1802,12 @@ _OBSERVER_JS = r"""
     } else {
       const ul = el("ul", "m-list");
       for (const m of ms.slice(0, 6)) {
-        const li = el("li", "m-row");
-        li.setAttribute("role", "button");
-        li.tabIndex = 0;
-        li.dataset.stepId = m.id;
+        const li = el("li", m.step_id ? "m-row" : "m-row is-static");
+        if (m.step_id) {
+          li.setAttribute("role", "button");
+          li.tabIndex = 0;
+          li.dataset.stepId = m.step_id;
+        }
         li.append(
           el("span", "m-date", m.mmdd || ""),
           el("span", "m-txt", m.human_action || m.text),
