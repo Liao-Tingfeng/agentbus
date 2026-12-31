@@ -96,6 +96,10 @@ VALID_INBOX_KINDS = ("handoff", "blocker", "review", "decision", "action")
 VALID_INBOX_PRIORITIES = ("p0", "normal")
 VALID_INBOX_STATUSES = ("open", "acked", "done")
 
+MIN_MAX_CONCURRENCY = 1
+MAX_MAX_CONCURRENCY = 8
+DEFAULT_MAX_CONCURRENCY = 1
+
 _LEADING_BRACKET_PREFIX_RE = re.compile(r"^(?:【[^】]*】|\[[^\]]*\])")
 
 
@@ -135,6 +139,18 @@ def guard_display_width(val: str, field_name: str, max_width: float, hint: str) 
         )
 
 
+def validate_max_concurrency(val: Any) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(
+            f"Invalid max_concurrency {val!r}; expected integer in range {MIN_MAX_CONCURRENCY}..{MAX_MAX_CONCURRENCY}"
+        )
+    if val < MIN_MAX_CONCURRENCY or val > MAX_MAX_CONCURRENCY:
+        raise ValueError(
+            f"Invalid max_concurrency {val}; expected integer in range {MIN_MAX_CONCURRENCY}..{MAX_MAX_CONCURRENCY}"
+        )
+    return val
+
+
 def guard_project_fields(
     *,
     name: str,
@@ -144,12 +160,14 @@ def guard_project_fields(
     is_create: bool,
     name_provided: bool,
     track_provided: bool,
+    max_concurrency: Any = DEFAULT_MAX_CONCURRENCY,
     enforce_work_width: bool = True,
 ) -> str:
     if not name:
         raise ValueError("Project name must be non-empty")
     if scope not in VALID_SCOPES:
         raise ValueError(f"Invalid scope '{scope}'; expected one of {VALID_SCOPES}")
+    validate_max_concurrency(max_concurrency)
     canonical_status = normalize_project_status(status)
     if enforce_work_width and scope == "work":
         if is_create or name_provided:

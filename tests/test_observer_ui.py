@@ -149,6 +149,7 @@ def test_observer_http_405_xss_escaping_copy_context_age_and_sse(tmp_path: Path)
         assert data["read_only"] is True
         assert "Full canary approval context" not in body.decode("utf-8")
         work_p = next(p for p in data["projects"] if p["id"] == "p_work")
+        assert work_p["max_concurrency"] == 1 and work_p["active_count"] == 0 and work_p["available_slots"] == 1
         locked = next(s for s in work_p["steps"] if s["id"] == "s_locked")
         assert locked["unmet_dep_details"] == [{"id": "s_pre", "state": "blocked"}]
         assert locked["review_tier"] == "l2"

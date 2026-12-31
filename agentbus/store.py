@@ -19,6 +19,7 @@ from typing import Any
 
 from agentbus.events import DomainEvent, EventBus
 from agentbus.guards import (
+    DEFAULT_MAX_CONCURRENCY,
     DEFAULT_REVIEW_TIER,
     DEFAULT_STEP_PRIORITY,
     LEGACY_STATUS_TO_CANONICAL,
@@ -37,6 +38,7 @@ from agentbus.guards import (
     normalize_actor,
     normalize_project_status,
     step_priority_rank,
+    validate_max_concurrency,
 )
 from agentbus.sanitize import (
     WORK_HUMAN_ACTION_MAX_WIDTH,
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS projects (
     status TEXT NOT NULL CHECK(status IN ('blocked', 'active', 'review', 'planned', 'done', 'archived')),
     goal TEXT NOT NULL DEFAULT '',
     priority INTEGER NOT NULL DEFAULT 50,
+    max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency >= 1 AND max_concurrency <= 8),
     updated_at TEXT NOT NULL
 );
 
@@ -234,8 +237,10 @@ class BoardStore:
         p_row = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'projects'").fetchone()
         if p_row and p_row["sql"]:
             ddl = p_row["sql"]
+            p_cols = {c["name"] for c in conn.execute("PRAGMA table_info(projects)").fetchall()}
             needs_rebuild = ("'active'" not in ddl) or ("'research'" not in ddl)
             if needs_rebuild:
+                mc_expr = "CASE WHEN max_concurrency BETWEEN 1 AND 8 THEN max_concurrency ELSE 1 END" if "max_concurrency" in p_cols else "1"
                 conn.execute("PRAGMA foreign_keys=OFF;")
                 try:
                     conn.execute("BEGIN IMMEDIATE")
@@ -249,13 +254,14 @@ class BoardStore:
                             status TEXT NOT NULL CHECK(status IN ('blocked', 'active', 'review', 'planned', 'done', 'archived')),
                             goal TEXT NOT NULL DEFAULT '',
                             priority INTEGER NOT NULL DEFAULT 50,
+                            max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency >= 1 AND max_concurrency <= 8),
                             updated_at TEXT NOT NULL
                         )
                         """
                     )
                     conn.execute(
-                        """
-                        INSERT INTO projects_new(id, name, track, scope, status, goal, priority, updated_at)
+                        f"""
+                        INSERT INTO projects_new(id, name, track, scope, status, goal, priority, max_concurrency, updated_at)
                         SELECT id, name, track, scope,
                             CASE status
                                 WHEN '已阻塞' THEN 'blocked'
@@ -272,7 +278,7 @@ class BoardStore:
                                 WHEN 'archived' THEN 'archived'
                                 ELSE 'planned'
                             END,
-                            goal, priority, updated_at
+                            goal, priority, {mc_expr}, updated_at
                         FROM projects
                         """
                     )
@@ -284,6 +290,16 @@ class BoardStore:
                     raise
                 finally:
                     conn.execute("PRAGMA foreign_keys=ON;")
+            elif "max_concurrency" not in p_cols:
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    conn.execute(
+                        "ALTER TABLE projects ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrency >= 1 AND max_concurrency <= 8)"
+                    )
+                    conn.execute("COMMIT")
+                except Exception:
+                    self._safe_rollback(conn)
+                    raise
 
         # Expand inbox & trigger_events scope CHECK to include 'research' when upgrading older DBs
         for tbl, create_sql, cols_csv in (
@@ -572,10 +588,16 @@ class BoardStore:
             if unmet:
                 item["unmet_dep_details"] = unmet
             compact.append(item)
+        p_meta = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        mc = int(p_meta["max_concurrency"]) if (p_meta and "max_concurrency" in p_meta.keys() and p_meta["max_concurrency"] is not None) else DEFAULT_MAX_CONCURRENCY
+        active_count = sum(1 for r in rows if r["state"] == "active")
         return {
             "project_id": project_id,
             "status": derived,
             "open_count": len(open_steps),
+            "max_concurrency": mc,
+            "active_count": active_count,
+            "available_slots": max(0, mc - active_count),
             "steps": compact,
         }
 
@@ -616,6 +638,7 @@ class BoardStore:
         status: str | None = None,
         goal: str | None = None,
         priority: int | None = None,
+        max_concurrency: int | None = None,
         actor: str = "agent",
     ) -> dict[str, Any]:
         if self.read_only:
@@ -638,6 +661,7 @@ class BoardStore:
                 final_status = "active" if status is None else status.strip()
                 final_goal = (goal or "").strip()
                 final_priority = 50 if priority is None else int(priority)
+                final_mc = DEFAULT_MAX_CONCURRENCY if max_concurrency is None else validate_max_concurrency(max_concurrency)
                 op = "create"
             else:
                 final_name = existing["name"] if name is None else name.strip()
@@ -651,6 +675,8 @@ class BoardStore:
                 final_status = existing["status"] if status is None else status.strip()
                 final_goal = existing["goal"] if goal is None else goal.strip()
                 final_priority = existing["priority"] if priority is None else int(priority)
+                prev_mc = int(existing["max_concurrency"]) if ("max_concurrency" in existing.keys() and existing["max_concurrency"] is not None) else DEFAULT_MAX_CONCURRENCY
+                final_mc = prev_mc if max_concurrency is None else validate_max_concurrency(max_concurrency)
                 op = "update"
 
             canonical_status = guard_project_fields(
@@ -661,13 +687,14 @@ class BoardStore:
                 is_create=existing is None,
                 name_provided=name is not None,
                 track_provided=track is not None,
+                max_concurrency=final_mc,
                 enforce_work_width=self.enforce_work_width,
             )
 
             conn.execute(
                 """
-                INSERT INTO projects(id, name, track, scope, status, goal, priority, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO projects(id, name, track, scope, status, goal, priority, max_concurrency, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     name=excluded.name,
                     track=excluded.track,
@@ -675,9 +702,10 @@ class BoardStore:
                     status=excluded.status,
                     goal=excluded.goal,
                     priority=excluded.priority,
+                    max_concurrency=excluded.max_concurrency,
                     updated_at=excluded.updated_at
                 """,
-                (proj_id, final_name, final_track, final_scope, canonical_status, final_goal, final_priority, now),
+                (proj_id, final_name, final_track, final_scope, canonical_status, final_goal, final_priority, final_mc, now),
             )
             row = dict(conn.execute("SELECT * FROM projects WHERE id = ?", (proj_id,)).fetchone())
             ev = self._record_event(conn, actor, "project", proj_id, op, row)
@@ -1309,10 +1337,15 @@ class BoardStore:
                 proj_out: list[dict[str, Any]] = []
                 if p_row:
                     pd = dict(p_row)
+                    mc = int(pd.get("max_concurrency") or DEFAULT_MAX_CONCURRENCY)
+                    active_cnt = sum(1 for x in proj_steps if x["state"] == "active")
                     pd["stored_status"] = normalize_project_status(pd["status"])
                     pd["derived_status"] = derive_project_status(pd["stored_status"], proj_steps)
                     pd["status"] = pd["derived_status"]
                     pd["done_count"] = sum(1 for x in proj_steps if x["state"] == "done")
+                    pd["max_concurrency"] = mc
+                    pd["active_count"] = active_cnt
+                    pd["available_slots"] = max(0, mc - active_cnt)
                     pd["steps"] = [step_full]
                     proj_out.append(pd)
                 cfg = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM config").fetchall()}
@@ -1387,10 +1420,16 @@ class BoardStore:
             )
             for p in proj_rows:
                 pid = p["id"]
+                proj_all_steps = all_steps_by_proj[pid]
+                mc = int(p.get("max_concurrency") or DEFAULT_MAX_CONCURRENCY)
+                active_cnt = sum(1 for s in proj_all_steps if s["state"] == "active")
                 p["steps"] = out_steps_by_proj[pid]
                 p["done_count"] = done_count_by_proj[pid]
+                p["max_concurrency"] = mc
+                p["active_count"] = active_cnt
+                p["available_slots"] = max(0, mc - active_cnt)
                 p["stored_status"] = normalize_project_status(p["status"])
-                p["derived_status"] = derive_project_status(p["stored_status"], all_steps_by_proj[pid])
+                p["derived_status"] = derive_project_status(p["stored_status"], proj_all_steps)
                 p["status"] = p["derived_status"]
 
             proj_rows.sort(key=project_sort_key)

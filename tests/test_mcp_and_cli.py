@@ -35,13 +35,13 @@ def test_mcp_six_tools_step_id_alias_inbox_autolink_and_open_summary(tmp_path: P
         "inbox_resolve",
     ]
 
-    # Create project & inbox via MCP
+    # Create project & inbox via MCP (with max_concurrency)
     proj = _call_mcp_tool(
         mcp,
         "board_upsert_project",
-        {"id": "p_api", "name": "Gateway", "track": "Core", "scope": "work", "status": "active", "actor": "agent:lead"},
+        {"id": "p_api", "name": "Gateway", "track": "Core", "scope": "work", "status": "active", "max_concurrency": 2, "actor": "agent:lead"},
     )
-    assert proj["id"] == "p_api" and proj["status"] == "active"
+    assert proj["id"] == "p_api" and proj["status"] == "active" and proj["max_concurrency"] == 2
 
     ib = _call_mcp_tool(
         mcp,
@@ -84,9 +84,11 @@ def test_mcp_six_tools_step_id_alias_inbox_autolink_and_open_summary(tmp_path: P
     assert st["project_open_summary"]["open_count"] == 1
     assert st["project_open_summary"]["steps"][0]["id"] == "s_rl"
 
-    # Compact default board_read omits spec; step_id expands spec
+    # Compact default board_read omits spec and surfaces concurrency counts; step_id expands spec
     compact = _call_mcp_tool(mcp, "board_read", {"scope": "work"})
-    s_compact = compact["projects"][0]["steps"][0]
+    p_compact = compact["projects"][0]
+    assert p_compact["max_concurrency"] == 2 and p_compact["active_count"] == 1 and p_compact["available_slots"] == 1
+    s_compact = p_compact["steps"][0]
     assert "spec" not in s_compact and s_compact["has_spec"] is True
 
     expanded = _call_mcp_tool(mcp, "board_read", {"step_id": "s_rl"})
@@ -137,10 +139,16 @@ def test_cli_init_demo_snippets_trigger_events_and_check_registry(tmp_path: Path
     )
     ib_cli = json.loads(capsys.readouterr().out)
     assert ib_cli["posted"] is True and ib_cli["id"]
+    # set-project --max-concurrency updates project and exposes counts in compact snapshot
+    assert cli.main(["--base-dir", str(base), "set-project", "--id", "p_demo", "--max-concurrency", "3"]) == 0
+    proj_cli = json.loads(capsys.readouterr().out)
+    assert proj_cli["max_concurrency"] == 3
     assert cli.main(["--base-dir", str(base), "snapshot", "--scope", "work", "--compact"]) == 0
     snap_cli = json.loads(capsys.readouterr().out)
     cli_item = next(x for x in snap_cli["inbox"] if x["id"] == ib_cli["id"])
     assert cli_item["project_id"] is None and cli_item["due_date"] == "2027-03-15"
+    p_demo_snap = next(p for p in snap_cli["projects"] if p["id"] == "p_demo")
+    assert p_demo_snap["max_concurrency"] == 3 and p_demo_snap["active_count"] == 1 and p_demo_snap["available_slots"] == 2
 
     # check-registry passes for demo project (registered in template registry.json)
     assert cli.main(["--base-dir", str(base), "check-registry"]) == 0

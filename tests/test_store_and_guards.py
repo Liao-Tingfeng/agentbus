@@ -419,15 +419,61 @@ def test_r1_p1_earliest_legacy_chinese_db_without_wake_at_migrates_and_reads_cle
     try:
         cols = {r["name"] for r in conn2.execute("PRAGMA table_info(steps)").fetchall()}
         idxs = {r["name"] for r in conn2.execute("PRAGMA index_list(steps)").fetchall()}
+        proj_cols = {r["name"] for r in conn2.execute("PRAGMA table_info(projects)").fetchall()}
         inbox_cols = {r["name"] for r in conn2.execute("PRAGMA table_info(inbox)").fetchall()}
         inbox_idxs = {r["name"] for r in conn2.execute("PRAGMA index_list(inbox)").fetchall()}
         assert {"wake_at", "spec", "human_action", "priority", "review_tier", "depends_on"}.issubset(cols)
         assert "idx_steps_wake" in idxs
+        assert "max_concurrency" in proj_cols
         assert "due_date" in inbox_cols
         assert "idx_inbox_due" in inbox_idxs
     finally:
         conn2.close()
     assert rw.read_board(scope="work")["projects"][0]["steps"][0]["review_tier"] == "l0"
+    assert rw.read_board(scope="work")["projects"][0]["max_concurrency"] == 1
+
+
+def test_project_max_concurrency_bounds_active_count_and_legacy_ro(tmp_path: Path):
+    """max_concurrency enforces 1..8 bounds, preserves on PATCH, excludes needs_review from active_count, and computes available_slots."""
+    store = BoardStore(base_dir=tmp_path)
+    # Out-of-range and non-integer values MUST fail
+    for bad in (0, 9, -2, True, "2"):
+        with pytest.raises(ValueError, match="Invalid max_concurrency"):
+            store.upsert_project(id="p_bad", name="Bad", track="Core", scope="research", max_concurrency=bad)  # type: ignore[arg-type]
+
+    p = store.upsert_project(id="p_par", name="Parallel", track="Core", scope="research", max_concurrency=3)
+    assert p["max_concurrency"] == 3
+    # PATCH without max_concurrency preserves stored value
+    assert store.upsert_project(id="p_par", goal="Keep 3")["max_concurrency"] == 3
+
+    # 1 active + 1 needs_review + 1 waiting_human + 1 planned -> active_count == 1 (needs_review excluded!), available_slots == 2
+    store.upsert_step(id="s_a1", project_id="p_par", text="Active 1", state="active", owner="agent:dev")
+    store.upsert_step(id="s_rev", project_id="p_par", text="In review", state="needs_review", review_tier="l1", owner="agent:dev")
+    store.upsert_step(id="s_wh", project_id="p_par", text="Wait human", human_action="Approve", state="waiting_human", owner="human")
+    store.upsert_step(id="s_pl", project_id="p_par", text="Queued", state="planned", owner="agent:dev")
+
+    snap = store.read_board(project_id="p_par")
+    p_view = snap["projects"][0]
+    assert p_view["max_concurrency"] == 3
+    assert p_view["active_count"] == 1
+    assert p_view["available_slots"] == 2
+
+    # Reducing max_concurrency below active_count clamps available_slots at 0
+    store.upsert_step(id="s_a2", project_id="p_par", text="Active 2", state="active", owner="agent:dev")
+    store.upsert_project(id="p_par", max_concurrency=1)
+    p_clamped = store.read_board(project_id="p_par")["projects"][0]
+    assert p_clamped["max_concurrency"] == 1
+    assert p_clamped["active_count"] == 2
+    assert p_clamped["available_slots"] == 0
+
+    # Single-step read_board(step_id=...) and upsert_step(include_project_summary=True) also expose concurrency fields
+    step_snap = store.read_board(step_id="s_a1")
+    assert step_snap["projects"][0]["max_concurrency"] == 1
+    assert step_snap["projects"][0]["active_count"] == 2
+    assert step_snap["projects"][0]["available_slots"] == 0
+    upd = store.upsert_step(id="s_a2", project_id="p_par", state="needs_review", include_project_summary=True)
+    assert upd["project_open_summary"]["active_count"] == 1
+    assert upd["project_open_summary"]["available_slots"] == 0
 
 
 def test_inbox_due_date_standalone_adhoc_validation_and_legacy_ro(tmp_path: Path):

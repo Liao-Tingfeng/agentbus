@@ -27,6 +27,9 @@ def _compact_board(board: dict[str, Any]) -> dict[str, Any]:
                 "status": p["status"],
                 "stored_status": p.get("stored_status", p["status"]),
                 "done_count": int(p.get("done_count", 0)),
+                "max_concurrency": int(p.get("max_concurrency", 1)),
+                "active_count": int(p.get("active_count", 0)),
+                "available_slots": int(p.get("available_slots", 0)),
                 "updated_at": p.get("updated_at", ""),
                 "steps": [
                     {
@@ -369,6 +372,21 @@ def cmd_post_inbox(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def cmd_set_project(args: argparse.Namespace) -> dict[str, Any]:
+    store = BoardStore(base_dir=args.base_dir)
+    return store.upsert_project(
+        id=args.id,
+        name=args.name,
+        track=args.track,
+        scope=args.scope,
+        status=args.status,
+        goal=args.goal,
+        priority=args.priority,
+        max_concurrency=args.max_concurrency,
+        actor=args.actor,
+    )
+
+
 def cmd_mark_step(args: argparse.Namespace) -> dict[str, Any]:
     store = BoardStore(base_dir=args.base_dir)
     return store.upsert_step(
@@ -520,6 +538,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_post.add_argument("--dedupe-open-text", action="store_true")
     sp_post.add_argument("--allow-unknown-project", action="store_true")
     sp_post.set_defaults(fn=cmd_post_inbox)
+
+    sp_proj = sub.add_parser("set-project", allow_abbrev=False, help="Create or PATCH-update a project (e.g. --max-concurrency)")
+    sp_proj.add_argument("--id", default="")
+    sp_proj.add_argument("--name", default=None)
+    sp_proj.add_argument("--track", default=None)
+    sp_proj.add_argument("--scope", default=None)
+    sp_proj.add_argument("--status", default=None)
+    sp_proj.add_argument("--goal", default=None)
+    sp_proj.add_argument("--priority", type=int, default=None)
+    sp_proj.add_argument("--max-concurrency", type=int, default=None)
+    sp_proj.add_argument("--actor", default="agent")
+    sp_proj.set_defaults(fn=cmd_set_project)
 
     sp_mark = sub.add_parser("mark-step", allow_abbrev=False, help="Create or PATCH-update a step")
     sp_mark.add_argument("--id", default="")

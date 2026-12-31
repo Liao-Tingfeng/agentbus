@@ -56,10 +56,11 @@ def create_mcp_server(base_dir: Path | str | None = None, *, store: BoardStore |
         include_done: bool = False,
         include_spec: bool = False,
     ) -> str:
-        """Read projects (with derived status, `done_count`, and step readiness), milestones, and open/acked inbox.
+        """Read projects (with derived status, `done_count`, `max_concurrency`/`active_count`/`available_slots`, and step readiness), milestones, and open/acked inbox.
 
         Compact by default (`include_done=False`, `include_spec=False`) to save context tokens.
         Pass `step_id` to expand one step's full `spec`, or set `include_done=True` / `include_spec=True`.
+        Note: `active_count` counts ONLY `state='active'` steps (`needs_review` does not consume concurrency slots).
         """
         try:
             return _dump(
@@ -86,12 +87,14 @@ def create_mcp_server(base_dir: Path | str | None = None, *, store: BoardStore |
         status: ProjectStatusLiteral | None = None,
         goal: str | None = None,
         priority: int | None = None,
+        max_concurrency: int | None = None,
         actor: str = "agent",
     ) -> str:
         """Create or PATCH-update a project.
 
         - Creating a new project REQUIRES explicit `scope` (never defaults into 'work').
         - Omitted (`None`) fields preserve stored values on updates.
+        - `max_concurrency`: integer in `1..8` (default `1`), governing parallel `active` steps (`needs_review` excluded).
         - Active projects keep deterministic status derived from their steps; set terminal `done`/`archived` explicitly.
         """
         try:
@@ -104,6 +107,7 @@ def create_mcp_server(base_dir: Path | str | None = None, *, store: BoardStore |
                     status=status,
                     goal=goal,
                     priority=priority,
+                    max_concurrency=max_concurrency,
                     actor=actor,
                 )
             )
