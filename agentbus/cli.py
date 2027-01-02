@@ -1,14 +1,14 @@
-"""Unified `agentbus` CLI: init, serve-mcp, serve-observer, snapshot, wake, mark-step, inbox, events, check-registry."""
+"""Unified `agentbus` CLI: init, serve-mcp, status, snapshot, wake, mark-step, inbox, events, check-registry."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 from typing import Any
 
+from agentbus.guards import step_priority_rank
 from agentbus.store import BoardStore, DEFAULT_BASE_DIR
 
 
@@ -148,7 +148,7 @@ def _build_client_snippets(base_dir: Path) -> dict[str, str]:
         "uvx_zero_install_mcp_json": uvx_block,
         "codex_config_toml": codex_toml,
         "session_hook_command": hook_cmd,
-        "observer_command": f"agentbus --base-dir {base_str} serve-observer",
+        "status_command": f"agentbus --base-dir {base_str} status",
     }
 
 
@@ -236,9 +236,9 @@ def cmd_init(args: argparse.Namespace) -> dict[str, Any] | None:
         + snippets["codex_config_toml"]
         + "\n--- 4. Zero-Install via uvx (optional) ---\n"
         + snippets["uvx_zero_install_mcp_json"]
-        + "\n\n--- 5. Open Read-Only Observer UI (127.0.0.1:8788) ---\n"
-        + snippets["observer_command"]
-        + "\n"
+        + "\n\n--- 5. Inspect Live State in Terminal (read-only) ---\n"
+        + snippets["status_command"]
+        + "\n(Optional UI plugins: plugins/web-observer/server.py, plugins/eink-e1001/)\n"
     )
     return None
 
@@ -250,16 +250,115 @@ def cmd_serve_mcp(args: argparse.Namespace) -> None:
     return None
 
 
-def cmd_serve_observer(args: argparse.Namespace) -> None:
-    from agentbus.observer_ui import serve_observer
+_STATUS_STATE_ORDER = {
+    "waiting_human": 0,
+    "active": 1,
+    "needs_review": 2,
+    "blocked": 3,
+    "waiting_time": 4,
+    "planned": 5,
+}
+_STATUS_MARKER = {
+    "waiting_human": "!",
+    "active": ">",
+    "needs_review": "?",
+    "blocked": "x",
+    "waiting_time": "@",
+    "planned": "-",
+}
 
-    serve_observer(
-        base_dir=args.base_dir,
-        host=args.host,
-        port=args.port,
-        locale=args.locale,
-        allow_remote=args.allow_remote,
+
+def format_status(board: dict[str, Any], *, base_dir: Path) -> str:
+    projects = board.get("projects", [])
+    inbox = board.get("inbox", [])
+    proj_names = {p["id"]: p["name"] for p in projects}
+
+    waiting_human = [
+        (p, s)
+        for p in projects
+        for s in p.get("steps", [])
+        if s.get("state") == "waiting_human"
+    ]
+    waiting_human.sort(key=lambda pair: (step_priority_rank(pair[1].get("priority")), pair[1]["id"]))
+    human_inbox = [i for i in inbox if i.get("to_agent") == "human"]
+    agent_inbox = [i for i in inbox if i.get("to_agent") != "human"]
+    total_active = sum(int(p.get("active_count", 0)) for p in projects)
+
+    lines = [
+        f"AgentBus Status (read-only · {base_dir})",
+        f"Summary: {len(projects)} projects · {total_active} active · "
+        f"{len(waiting_human)} waiting_human · {len(human_inbox)} human_inbox",
+    ]
+
+    if waiting_human or human_inbox:
+        lines.append("")
+        lines.append("Needs Your Attention:")
+        for p, s in waiting_human:
+            label = str(s.get("human_action") or s.get("text") or "").strip()
+            due = f" due={s['due_date']}" if s.get("due_date") else ""
+            lines.append(f"  ! [{s.get('priority', 'p1')}] ({p['name']}) {label}  [{s['id']}{due}]")
+        for i in human_inbox:
+            pid = str(i.get("project_id") or "").strip()
+            ctx = proj_names.get(pid, pid) if pid else f"ad-hoc/{i.get('scope', '')}"
+            due = f" due={i['due_date']}" if i.get("due_date") else ""
+            lines.append(f"  ! [{i.get('priority', 'p1')}] ({ctx}) {i['text']}  [{i['id']}{due}]")
+
+    lines.append("")
+    if not projects:
+        lines.append("No active projects.")
+    else:
+        lines.append("Projects:")
+        for p in projects:
+            lines.append(
+                f"  [{p['scope']}] {p['name']} ({p['id']})  status={p['status']}  "
+                f"slots={p.get('active_count', 0)}/{p.get('max_concurrency', 1)}  done={p.get('done_count', 0)}"
+            )
+            open_steps = [s for s in p.get("steps", []) if s.get("state") not in ("done", "cancelled")]
+            open_steps.sort(
+                key=lambda s: (_STATUS_STATE_ORDER.get(s.get("state", ""), 9), step_priority_rank(s.get("priority")), s["id"])
+            )
+            if not open_steps:
+                lines.append("    (all clear)")
+            for s in open_steps:
+                st = str(s.get("state", ""))
+                mark = _STATUS_MARKER.get(st, "-")
+                tier = str(s.get("review_tier") or "l0")
+                tag = f"{st}/{s.get('priority', 'p1')}" + (f"/{tier}" if tier != "l0" else "")
+                meta = [s["id"]]
+                if s.get("owner"):
+                    meta.append(f"owner={s['owner']}")
+                if s.get("due_date"):
+                    meta.append(f"due={s['due_date']}")
+                if s.get("wake_at"):
+                    meta.append(f"wake={str(s['wake_at'])[:16]}")
+                if s.get("unmet_deps"):
+                    meta.append(f"after={','.join(s['unmet_deps'])}")
+                lines.append(f"    {mark} [{tag}] {s['text']}  ({', '.join(meta)})")
+
+    if agent_inbox:
+        lines.append("")
+        lines.append(f"Agent Inbox ({len(agent_inbox)}):")
+        for i in agent_inbox:
+            pid = str(i.get("project_id") or "").strip()
+            ctx = proj_names.get(pid, pid) if pid else i.get("scope", "")
+            lines.append(f"  · [{i.get('priority', 'normal')}] -> {i['to_agent']} ({ctx}): {i['text']}  [{i['id']}]")
+
+    return "\n".join(lines) + "\n"
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    resolved_base = Path(args.base_dir).expanduser() if args.base_dir else DEFAULT_BASE_DIR
+    store = BoardStore(base_dir=resolved_base, read_only=True)
+    if not store.db_path.is_file():
+        sys.stderr.write(f"agentbus database not found at {store.db_path} — run 'agentbus init' first.\n")
+        raise SystemExit(1)
+    board = store.read_board(
+        scope=args.scope,
+        project_id=args.project_id,
+        include_done=False,
+        include_spec=False,
     )
+    sys.stdout.write(format_status(board, base_dir=resolved_base))
     return None
 
 
@@ -502,12 +601,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp_mcp = sub.add_parser("serve-mcp", allow_abbrev=False, help="Run the 6-tool stdio MCP server")
     sp_mcp.set_defaults(fn=cmd_serve_mcp)
 
-    sp_obs = sub.add_parser("serve-observer", allow_abbrev=False, help="Run the strictly read-only browser observer UI")
-    sp_obs.add_argument("--host", default=os.environ.get("AGENTBUS_OBSERVER_HOST", "127.0.0.1"))
-    sp_obs.add_argument("--port", type=int, default=int(os.environ.get("AGENTBUS_OBSERVER_PORT", "8788")))
-    sp_obs.add_argument("--locale", default=os.environ.get("AGENTBUS_LOCALE", "en"), choices=["en", "zh"])
-    sp_obs.add_argument("--allow-remote", action="store_true", help="Allow binding non-loopback address")
-    sp_obs.set_defaults(fn=cmd_serve_observer)
+    sp_status = sub.add_parser("status", allow_abbrev=False, help="Print read-only terminal overview of projects, queue, and attention items")
+    sp_status.add_argument("--scope", default="")
+    sp_status.add_argument("--project-id", default="")
+    sp_status.set_defaults(fn=cmd_status)
 
     sp_snap = sub.add_parser("snapshot", allow_abbrev=False, help="Dump read-only JSON snapshot")
     sp_snap.add_argument("--scope", default="")

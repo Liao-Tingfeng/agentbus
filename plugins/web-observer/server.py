@@ -12,6 +12,7 @@ Soft, calm, light-first editorial minimalism (inspired by Things 3 & Apple Notes
 
 from __future__ import annotations
 
+import argparse
 import html
 import ipaddress
 import json
@@ -25,13 +26,17 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if (_REPO_ROOT / "agentbus").is_dir() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from agentbus.events import DomainEvent, EventBus
 from agentbus.guards import VALID_SCOPES, localize_status, step_priority_rank
 from agentbus.store import BoardStore, DEFAULT_BASE_DIR
 
 DEFAULT_HOST = os.environ.get("AGENTBUS_OBSERVER_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.environ.get("AGENTBUS_OBSERVER_PORT", "8788"))
-DEFAULT_LOCALE = os.environ.get("AGENTBUS_LOCALE", "en")
+DEFAULT_LOCALE = "zh" if str(os.environ.get("AGENTBUS_LOCALE", "en")).strip().lower().startswith("zh") else "en"
 VALID_FILTER_SCOPES = ("", "all", *VALID_SCOPES)
 
 _WEEKDAYS_EN = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
@@ -2249,7 +2254,7 @@ def create_observer_server(
             f"Refusing non-loopback bind '{host}': observer UI is loopback-only by default "
             "(use 127.0.0.1 / ::1, or pass --allow-remote explicitly)"
         )
-    resolved_base = Path(base_dir) if base_dir is not None else DEFAULT_BASE_DIR
+    resolved_base = Path(base_dir).expanduser() if base_dir is not None else DEFAULT_BASE_DIR
     return ObserverHTTPServer(
         (host, int(port)),
         ObserverHandler,
@@ -2296,5 +2301,31 @@ def serve_observer(
         srv.server_close()
 
 
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="web-observer",
+        allow_abbrev=False,
+        description="Run the physically read-only local browser observer plugin for agentbus.",
+    )
+    p.add_argument("--base-dir", type=Path, default=None, help="Data directory (default: $AGENTBUS_DIR or ~/.agentbus)")
+    p.add_argument("--host", default=DEFAULT_HOST, help=f"Bind address (default: {DEFAULT_HOST})")
+    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"Port (default: {DEFAULT_PORT})")
+    p.add_argument("--locale", default=DEFAULT_LOCALE, choices=["en", "zh"], help="UI language (en or zh)")
+    p.add_argument("--allow-remote", action="store_true", help="Allow binding non-loopback address")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    serve_observer(
+        base_dir=args.base_dir,
+        host=args.host,
+        port=args.port,
+        locale=args.locale,
+        allow_remote=args.allow_remote,
+    )
+    return 0
+
+
 if __name__ == "__main__":
-    serve_observer()
+    raise SystemExit(main())

@@ -62,14 +62,14 @@ Or add to `mcp.json` (Cursor / Antigravity / Claude Desktop):
 }
 ```
 
-### 3. Open the Physically Read-Only Observer UI
+### 3. Inspect Live State in Terminal (Read-Only)
 
 ```bash
-agentbus serve-observer
-# -> http://127.0.0.1:8788 (SQLite mode=ro, GET/HEAD only, zero write buttons)
+agentbus status
+# SQLite mode=ro terminal view: attention items, active slots, DAG blockers & agent inbox
 ```
 
-That's it: **Project → Step → Observer** in under 60 seconds. Zero Docker, zero Redis, zero Node build chain.
+That's it: **Project → Step → Guardrails** in under 60 seconds. Zero Docker, zero Redis, zero web server required (optional read-only browser & e-ink projections live in [`plugins/`](#optional-plugins-plugins)).
 
 ---
 
@@ -90,15 +90,20 @@ flowchart LR
     Bus["In-Process EventBus<br/>(Post-Commit Outbox)"]
   end
 
-  subgraph ReadSide["Physically Read-Only Projections (SQLite mode=ro)"]
-    UI["Observer Web UI<br/>127.0.0.1:8788 · SSE · 405 on writes"]
+  subgraph CoreRead["Core Read-Only Surfaces (SQLite mode=ro)"]
+    CLI["CLI Status / Snapshot<br/>agentbus status · snapshot"]
     Hook["Session Context Hook<br/><30ms · Scope-Isolated"]
-    EInk["Optional E-Ink Plugin<br/>800x480 4-Gray Desk Display"]
+  end
+
+  subgraph Plugins["Optional Projection & Transport Plugins (plugins/)"]
+    UI["plugins/web-observer/<br/>127.0.0.1:8788 · SSE · 405 on writes"]
+    EInk["plugins/eink-e1001/<br/>800x480 4-Gray Desk Display"]
+    SSH["plugins/ssh-bridge/ & t3-workflows/"]
   end
 
   A1 & A2 & A3 --> MCP --> Guards --> DB --> Bus
   Bus -.-> UI
-  DB -. "mode=ro" .-> UI & Hook & EInk
+  DB -. "mode=ro" .-> CLI & Hook & UI & EInk
 ```
 
 ### The 6 Atomic MCP Tools
@@ -116,7 +121,7 @@ flowchart LR
 
 ## Code-Enforced Guardrails (Poka-Yoke)
 
-1. **Priority Queue (`p0` / `p1` / `p2`)**: High-priority `p0` tasks preempt normal `p1` and low `p2` work across `board_read`, context hooks, and Observer UI.
+1. **Priority Queue (`p0` / `p1` / `p2`)**: High-priority `p0` tasks preempt normal `p1` and low `p2` work across `board_read`, `agentbus status`, context hooks, and projection plugins.
 2. **DAG Dependencies (`depends_on`)**:
    - Rejects unknown IDs, self-dependencies, cancelled prerequisites, cross-scope dependencies (privacy lock), and multi-hop cycles (iterative DFS).
    - Blocks moving a step to `active` while prerequisites are unmet (unless `force=True` is explicitly logged).
@@ -127,11 +132,9 @@ flowchart LR
    - `l1`: fast incremental diff review.
    - `l2`: cold-start high-reasoning red-team audit.
    - **Upward upgrade** (`l0 → l1 → l2`) is allowed by any actor; **owner self-downgrade**, **skipping `needs_review`**, and **self-approval** (`actor == owner` or generic `actor="agent"`) are hard-rejected unless `force=True` is passed and recorded in the audit log.
-4. **Atomic Inbox Auto-Link (`inbox_id`)**: Passing `inbox_id` to `board_upsert_step` atomically marks the handoff `acked` on `active` and `done` on `done` (validating scope, project, and recipient match).
-5. **Instant Situational Awareness (`project_open_summary`)**: Every `board_upsert_step` MCP receipt includes a compact summary of the project's live derived status and open steps — no extra `board_read` round-trip needed.
-6. **Physically Read-Only Observer UI**:
-   - Opens SQLite strictly in `mode=ro`; returns `405 Method Not Allowed` (`Allow: GET, HEAD`) for every mutating HTTP verb; binds `127.0.0.1` by default; enforces `form-action 'none'` CSP and pure `textContent` DOM rendering (zero `innerHTML`, zero XSS).
-   - Shows live elapsed age (`12m`, `6h`, `2d` stale highlight) on active cards and a pure client-side **Copy Context** button on `waiting_human` cards.
+4. **Project Concurrency Slots (`max_concurrency`: `1..8`)**: Declares per-project parallelism and computes `active_count` / `available_slots` deterministically on read so multi-agent schedulers can backfill ready work without fixed slots.
+5. **Atomic Inbox Auto-Link (`inbox_id`) & Instant Situational Awareness**: Passing `inbox_id` to `board_upsert_step` atomically marks the handoff `acked` on `active` and `done` on `done` (validating scope, project, and recipient match). Every `board_upsert_step` MCP receipt includes a compact `project_open_summary` — no extra `board_read` round-trip needed.
+6. **Physical Read-Only Projection Boundary (`BoardStore(read_only=True)`)**: Every read-only consumer — core `agentbus status`, `hooks/inject.py`, and optional plugins (`plugins/web-observer/`, `plugins/eink-e1001/`) — opens SQLite strictly in `mode=ro` with zero write capability.
 
 ---
 
@@ -140,7 +143,7 @@ flowchart LR
 - **No human edit forms or Kanban drag-and-drop**: Humans observe and approve; agents mutate state through audited MCP commands.
 - **No infinite nested subtask trees (Composite pattern)**: Flat `Project → Step` with explicit `depends_on` DAG edges keeps prompts small and reasoning crisp.
 - **No custom workflow DSL**: State transitions live in clean Python guards, not brittle YAML scripting engines.
-- **No frontend build chain or external brokers**: Single-file Python stdlib Observer UI + SQLite WAL keeps cold start under 1 second.
+- **No frontend build chain, core WebUI bloat, or external brokers**: The core `agentbus/` package is strictly headless Python + SQLite WAL; optional browser and e-ink viewers live under `plugins/`.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full breakdown of **7 adopted patterns vs. 12 deliberately rejected patterns**.
 
@@ -148,11 +151,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full breakdown of **7 a
 
 ## Optional Plugins (`plugins/`)
 
-Keep the core pure local and opt in only to what you need:
+Keep the core pure headless local Python + SQLite and opt in only to what you need:
 
-- **`agentbus/hooks/inject.py`**: Ultra-thin (`<30ms`, stdlib-only) session context injector for Claude Code / Antigravity with runnable-vs-scheduled lane separation and hard zero-output isolation for red-team sandboxes.
-- **[`plugins/ssh-bridge/`](plugins/ssh-bridge/README.md)**: Resilient stdlib stdio SSH bridge for multi-machine agent fleets.
+- **`agentbus/hooks/inject.py`** (bundled hook): Ultra-thin (`<30ms`, stdlib-only) session context injector for Claude Code / Antigravity with runnable-vs-scheduled lane separation and hard zero-output isolation for red-team sandboxes.
+- **[`plugins/web-observer/`](plugins/web-observer/README.md)**: Optional physically read-only local browser UI (`127.0.0.1:8788`, SQLite `mode=ro`, `405` on writes, SSE live updates, zero build chain).
 - **[`plugins/eink-e1001/`](plugins/eink-e1001/README.md)**: 4-level grayscale 800×480 e-paper desk display renderer, read-only BYOS server, and ESP32-S3 USB-serial firmware for Seeed reTerminal E1001.
+- **[`plugins/ssh-bridge/`](plugins/ssh-bridge/README.md)**: Resilient stdlib stdio SSH bridge for multi-machine agent fleets.
 - **[`plugins/t3-workflows/`](plugins/t3-workflows/README.md)**: 0-LLM gatekeeper patrol, 3 circuit breakers, and tiered `l0`/`l1`/`l2` review routing templates.
 
 ---

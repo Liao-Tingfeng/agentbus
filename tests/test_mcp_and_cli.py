@@ -125,6 +125,34 @@ def test_cli_init_demo_snippets_trigger_events_and_check_registry(tmp_path: Path
     snippets_blob = json.dumps(init_res["snippets"])
     assert "pip install agentbus" not in snippets_blob
     assert "Liao-Tingfeng/agentbus" in snippets_blob
+    assert "status_command" in init_res["snippets"]
+    assert "observer_command" not in init_res["snippets"]
+
+    # Core CLI is strictly headless: `serve-observer` is NOT a core subcommand, while `status` renders read-only view
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["serve-observer"])
+    # Missing DB prints a friendly error instead of raw SQLite traceback
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--base-dir", str(tmp_path / "uninit_dir"), "status"])
+    assert exc_info.value.code == 1
+    assert "agentbus init" in capsys.readouterr().err
+
+    assert cli.main(["--base-dir", str(base), "status"]) == 0
+    status_out = capsys.readouterr().out
+    assert "AgentBus Status (read-only" in status_out
+    assert "Needs Your Attention:" in status_out
+    assert "Approve rollout" in status_out
+    assert "Demo Service (p_demo)" in status_out
+    assert "after=s_demo_1" in status_out
+
+    # Open inbox attached to a completed project keeps its project_id label (never mislabeled ad-hoc)
+    st_done_proj = BoardStore(base_dir=base)
+    st_done_proj.upsert_project(id="p_archived_ref", name="Done Proj", scope="work", status="done")
+    st_done_proj.post_inbox(to_agent="human", text="Postmortem sign-off", project_id="p_archived_ref", from_agent="agent:qa")
+    assert cli.main(["--base-dir", str(base), "status", "--scope", "work"]) == 0
+    status_out2 = capsys.readouterr().out
+    assert "(p_archived_ref) Postmortem sign-off" in status_out2
+    assert "(ad-hoc/work) Postmortem sign-off" not in status_out2
 
     # post-inbox --due-date creates a standalone ad-hoc human todo with due_date surfaced in compact snapshot
     assert (

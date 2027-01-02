@@ -62,14 +62,14 @@ claude mcp add agentbus -- agentbus serve-mcp
 }
 ```
 
-### 3. 启动严格只读浏览器观测台
+### 3. 终端只读查看实时状态
 
 ```bash
-agentbus serve-observer --locale zh
-# 打开 http://127.0.0.1:8788（SQLite mode=ro，仅开放 GET/HEAD，零写入按钮）
+agentbus status
+# SQLite mode=ro 终端总览：本人待拍板、项目并发槽位、DAG 前置阻塞与 Agent 收件箱
 ```
 
-无需 Docker、无需 Redis、无需 Node/React 构建链，60 秒完成 **Project → Step → Observer** 闭环。
+无需 Docker、无需 Redis、无需启动任何 Web 服务，60 秒完成 **Project → Step → 代码硬护栏** 闭环（可选的浏览器与墨水屏只读投影统一放在 [`plugins/`](#可选插件plugins)）。
 
 ---
 
@@ -90,15 +90,20 @@ flowchart LR
     Bus["进程内 EventBus<br/>（事务后 Outbox 广播）"]
   end
 
-  subgraph ReadSide["严格物理只读投影（SQLite mode=ro）"]
-    UI["本地观测台<br/>127.0.0.1:8788 · SSE · 写方法 405"]
+  subgraph CoreRead["内核只读入口（SQLite mode=ro）"]
+    CLI["终端只读视图<br/>agentbus status · snapshot"]
     Hook["会话注入 Hook<br/><30ms · 按目录域隔离"]
-    EInk["可选墨水屏插件<br/>800x480 四灰桌面屏"]
+  end
+
+  subgraph Plugins["可选投影与跨端插件（plugins/）"]
+    UI["plugins/web-observer/<br/>127.0.0.1:8788 · SSE · 写方法 405"]
+    EInk["plugins/eink-e1001/<br/>800x480 四灰桌面墨水屏"]
+    SSH["plugins/ssh-bridge/ & t3-workflows/"]
   end
 
   A1 & A2 & A3 --> MCP --> Guards --> DB --> Bus
   Bus -.-> UI
-  DB -. "mode=ro" .-> UI & Hook & EInk
+  DB -. "mode=ro" .-> CLI & Hook & UI & EInk
 ```
 
 ### 6 个原子 MCP 工具
@@ -116,7 +121,7 @@ flowchart LR
 
 ## 核心硬约束（把纪律写进代码）
 
-1. **三档任务优先级（`p0` / `p1` / `p2`）**：高优 `p0` 自动插队，跨 MCP、Hook 与观测台排序完全一致。
+1. **三档任务优先级（`p0` / `p1` / `p2`）**：高优 `p0` 自动插队，跨 MCP、`agentbus status`、Hook 与所有外挂投影插件排序完全一致。
 2. **轻量前置依赖 DAG（`depends_on`）**：
    - 自动拦截不存在的依赖、自依赖、已取消前置、跨 `scope` 隐私依赖以及多跳环路（迭代 DFS）；
    - 前置未全 `done` 时硬拒切入 `active`（仅显式 `force=True` 放行并留审计）；取消/删除被非终态下游引用的前置同样阻断；
@@ -124,9 +129,9 @@ flowchart LR
 3. **分级审验硬门禁（`review_tier`：`l0` / `l1` / `l2`）**：
    - `l0`：纯单测直过；`l1`：快模型增量 Diff 复核；`l2`：冷启动高推理红队终审；
    - 允许任意角色向上升档；对 `l1`/`l2` 代码层硬拦截**绕过 `needs_review` 直跳 `done`**、**执行者自审自批（含缺省泛化 `actor="agent"` 与改 `owner` 逃逸）**及**自我降级**（仅显式 `force=True` 放行并审计留痕）。
-4. **原子级 `inbox_id` 联动 + 写回附带全景**：`board_upsert_step` 传入 `inbox_id` 时，在同一 SQLite 事务内随 `active` 自动 `acked`、随 `done` 自动关单；每次写回附带紧凑 `project_open_summary`，多 Agent 协作无需额外轮次读板。
-5. **严格物理只读观测台**：SQLite `mode=ro`、HTTP 仅开放 `GET`/`HEAD`（写方法返回 `405`）、默认仅绑 `127.0.0.1`、CSP `form-action 'none'`、零 `innerHTML`；活跃卡显示距今耗时（`12m` / `6h` / 超 24h 标黄预警），`waiting_human` 卡片自带纯只读「复制上下文」按钮。
-6. **平滑兼容旧中文库**：底层 `projects.status` 采用标准英文枚举（`blocked/active/review/planned/done/archived`），同时透明兼容读取和无损迁移旧中文状态库。
+4. **项目级并发槽位（`max_concurrency`：`1..8`）**：声明每个项目的允许并行数，读侧实时确定性计算 `active_count` 与 `available_slots`，支撑多 Agent 自主滚动补位而无需固定槽位分配。
+5. **原子级 `inbox_id` 联动 + 写回附带全景**：`board_upsert_step` 传入 `inbox_id` 时，在同一 SQLite 事务内随 `active` 自动 `acked`、随 `done` 自动关单；每次写回附带紧凑 `project_open_summary`，多 Agent 协作无需额外轮次读板。
+6. **物理只读投影边界与平滑兼容**：所有读侧表面（内核 `agentbus status`、`hooks/inject.py` 及外挂 `plugins/web-observer/`、`plugins/eink-e1001/`）均强制 `BoardStore(read_only=True)`（SQLite `mode=ro`）；底层 `projects.status` 采用标准英文枚举并透明兼容读取旧中文状态库。
 
 ---
 
@@ -135,7 +140,7 @@ flowchart LR
 - **不做人类建卡/拖拽看板**：减少人为维护负担，消灭 Web 写攻击面。
 - **不做无限层级的嵌套子任务树**：保持扁平 `Project → Step` + 显式 DAG 依赖，确保单次读写上下文极轻。
 - **不造自定义工作流 DSL**：用清晰可读的 Python 护栏代码代替难调试的 YAML/DSL。
-- **不引入前端打包链与外部消息中间件**：纯 Python 标准库 + SQLite WAL，开箱即用。
+- **不在内核塞入 WebUI、前端打包链或外部消息中间件**：内核保持纯无头 Python + SQLite WAL，浏览器与墨水屏观测面均以独立插件挂接在 `plugins/`。
 
 详见 [架构设计文档](docs/ARCHITECTURE.md)（含 **7 个采纳模式 vs. 12 个主动拒绝模式** 完整说明）。
 
@@ -143,11 +148,12 @@ flowchart LR
 
 ## 可选插件（`plugins/`）
 
-内核默认纯本机零 SSH 开箱即用，以下插件按需选用：
+内核保持纯无头本机任务总线，以下投影与跨端插件按需选用：
 
-- **`agentbus/hooks/inject.py`**：`<30ms` 零依赖会话注入 Hook，将「此刻可执行队头」与「未来 `waiting_time`/里程碑」分栏展示，并严格隔离红队沙盒零输出。
-- **[`plugins/ssh-bridge/`](plugins/ssh-bridge/README.md)**：跨机协作用的纯标准库 SSH stdio MCP 桥接器。
+- **`agentbus/hooks/inject.py`**（内置轻量 Hook）：`<30ms` 零依赖会话注入 Hook，将「此刻可执行队头」与「未来 `waiting_time`/里程碑」分栏展示，并严格隔离红队沙盒零输出。
+- **[`plugins/web-observer/`](plugins/web-observer/README.md)**：可选物理只读浏览器观测台（`127.0.0.1:8788`，SQLite `mode=ro`，写方法 `405`，SSE 实时刷新，零构建链）。
 - **[`plugins/eink-e1001/`](plugins/eink-e1001/README.md)**：Seeed reTerminal E1001 桌面四灰墨水屏渲染器、只读 BYOS 服务与 ESP32-S3 USB 串口固件。
+- **[`plugins/ssh-bridge/`](plugins/ssh-bridge/README.md)**：跨机协作用的纯标准库 SSH stdio MCP 桥接器。
 - **[`plugins/t3-workflows/`](plugins/t3-workflows/README.md)**：0-LLM 守门巡检、三道硬熔断闸门与 `l0`/`l1`/`l2` 分级审验路由模板。
 
 ---

@@ -29,8 +29,8 @@ Run the 100% synthetic fake-data showcase (isolated in `/tmp/agentbus-e1001-demo
 # 1. Seed synthetic tasks & render 800x480 4-gray PNG (add --usb to push directly to E1001)
 python3 plugins/eink-e1001/demo_showcase.py --scene 1 --locale zh
 
-# 2. Launch the read-only browser observer on the exact same synthetic DB
-agentbus --base-dir /tmp/agentbus-e1001-demo serve-observer --port 8799 --locale zh
+# 2. Launch the optional read-only browser observer plugin on the exact same synthetic DB
+python3 plugins/web-observer/server.py --base-dir /tmp/agentbus-e1001-demo --port 8799 --locale zh
 
 # 3. Advance scenes live (triggers anti-preemption + L2 self-approval guard + DAG unlock)
 python3 plugins/eink-e1001/demo_showcase.py --scene 2 --locale zh   # add --usb for E1001

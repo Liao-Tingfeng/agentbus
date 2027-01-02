@@ -1,8 +1,10 @@
-"""Tests for the strictly physically read-only `agentbus.observer_ui`."""
+"""Tests for the strictly physically read-only `plugins/web-observer` plugin."""
 
 from __future__ import annotations
 
 import http.client
+import importlib
+import importlib.util
 import json
 import sqlite3
 import threading
@@ -12,15 +14,25 @@ from pathlib import Path
 import pytest
 
 from agentbus.events import EventBus
-from agentbus.observer_ui import (
-    DEFAULT_HOST,
-    DEFAULT_PORT,
-    build_observer_payload,
-    create_observer_server,
-    format_elapsed_age,
-    is_loopback_host,
-)
 from agentbus.store import BoardStore
+
+
+def _load_web_observer_module():
+    plugin_path = Path(__file__).resolve().parent.parent / "plugins" / "web-observer" / "server.py"
+    spec = importlib.util.spec_from_file_location("agentbus_plugin_web_observer", plugin_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_OBS = _load_web_observer_module()
+DEFAULT_HOST = _OBS.DEFAULT_HOST
+DEFAULT_PORT = _OBS.DEFAULT_PORT
+build_observer_payload = _OBS.build_observer_payload
+create_observer_server = _OBS.create_observer_server
+format_elapsed_age = _OBS.format_elapsed_age
+is_loopback_host = _OBS.is_loopback_host
 
 
 def _seed(tmp_path: Path) -> tuple[BoardStore, EventBus]:
@@ -100,6 +112,28 @@ def _req(host: str, port: int, method: str, path: str, headers: dict[str, str] |
         return resp.status, dict(resp.getheaders()), resp.read()
     finally:
         conn.close()
+
+
+def test_observer_lives_only_in_plugins_and_has_standalone_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    with pytest.raises(ModuleNotFoundError):
+        importlib.import_module("agentbus.observer_ui")
+
+    args = _OBS.build_parser().parse_args(
+        ["--base-dir", str(tmp_path), "--host", "127.0.0.1", "--port", "8799", "--locale", "zh"]
+    )
+    assert args.base_dir == tmp_path
+    assert args.host == "127.0.0.1"
+    assert args.port == 8799
+    assert args.locale == "zh"
+    assert args.allow_remote is False
+
+    # Tilde in --base-dir must expand even when invoked without a shell (e.g. systemd / LaunchAgent)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    srv = create_observer_server(base_dir="~/.agentbus-tilde", host="127.0.0.1", port=0)
+    try:
+        assert srv.base_dir == tmp_path / ".agentbus-tilde"
+    finally:
+        srv.server_close()
 
 
 def test_observer_loopback_lock_readonly_sqlite_and_elapsed_age(tmp_path: Path):
