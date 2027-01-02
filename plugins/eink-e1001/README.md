@@ -10,7 +10,7 @@ Optional physically read-only hardware projection for the **Seeed Studio reTermi
   - Bottom-right: pinned `waiting_human` actions (`p0` inverted badge) + open human inbox.
 - **Zero-Playwright Local Rendering**: `render_e1001.py` automatically uses system Chrome / Chromium / Edge in headless mode (`--headless=new`), and falls back to Playwright only on headless servers without a browser installed.
 - **Transport Options**:
-  1. **USB-C serial push** (`usb_sync.py` + `firmware/e1001_usb_receiver.ino` + zero-install Chrome WebSerial page `web-studio/index.html`) — no Wi-Fi required on the E1001, 460800 baud CRC32-verified 4-gray frames, renders a 100% synthetic welcome board on very first boot after fresh flash and stays boot-safe (no flicker) on all subsequent USB reconnects;
+  1. **USB-C serial push** (`usb_sync.py` + `firmware/e1001_usb_receiver.ino`) — no Wi-Fi required on the E1001, 460800 baud CRC32-verified 4-gray frames, renders a 100% synthetic welcome board on very first boot after fresh flash and stays boot-safe (no flicker) on all subsequent USB reconnects;
   2. **Wi-Fi TRMNL BYOS HTTP server** (`byos_server.py`) — MAC-allowlisted, token-protected `/screen.png`, compatible with stock TRMNL firmware.
 
 ## Quick Start (60-Second Synthetic Demo)

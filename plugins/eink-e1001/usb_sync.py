@@ -11,7 +11,7 @@ import time
 import zlib
 from io import BytesIO
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import serial
 import serial.tools.list_ports
@@ -65,28 +65,63 @@ def open_serial(port: str) -> serial.Serial:
     ser.dtr = False
     ser.rts = False
     ser.open()
-    time.sleep(0.15)
+    time.sleep(0.25)
     ser.reset_input_buffer()
     return ser
 
 
-def readline_filtered(ser: serial.Serial, timeout_s: float = 4.0) -> str:
+def readline_filtered(
+    ser: serial.Serial,
+    timeout_s: float = 4.0,
+    *,
+    accept: Optional[Callable[[str], bool]] = None,
+) -> str:
+    matcher = accept or (
+        lambda line: line == "READY" or any(line.startswith(p) for p in ("PONG ", "OK ", "ERR:"))
+    )
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         line = ser.readline().decode("ascii", errors="ignore").strip()
-        if any(line.startswith(p) for p in ("PONG ", "READY", "OK ", "ERR:")):
+        if not line:
+            continue
+        if matcher(line):
             return line
     return ""
+
+
+def _handshake_frame(ser: serial.Serial, hdr: bytes, *, attempts: int = 2) -> str:
+    """Send frame header and wait for exact `READY` (tolerating CH340 boot banner `READY:E1001-USB ...`)."""
+    last_resp = ""
+    for attempt in range(attempts):
+        ser.reset_input_buffer()
+        ser.write(hdr)
+        ser.flush()
+        saw_boot_banner = False
+        deadline = time.monotonic() + (2.5 if attempt == 0 and attempts > 1 else 4.0)
+        while time.monotonic() < deadline:
+            line = ser.readline().decode("ascii", errors="ignore").strip()
+            if not line:
+                continue
+            if line.startswith("READY:E1001-USB"):
+                # macOS CH340 open can trigger an ESP32-S3 reset; retry header cleanly once booted
+                saw_boot_banner = True
+                break
+            if line == "READY" or line.startswith("ERR:"):
+                return line
+        if saw_boot_banner and attempt + 1 < attempts:
+            time.sleep(0.15)
+            continue
+        if attempt + 1 < attempts:
+            time.sleep(0.2)
+            continue
+    return last_resp
 
 
 def send_frame(ser: serial.Serial, frame_2bpp: bytes, hash12: str, clear_first: bool = False) -> str:
     h12 = (hash12 + "000000000000")[:12].encode("ascii", errors="replace")
     crc = zlib.crc32(frame_2bpp) & 0xFFFFFFFF
     hdr = MAGIC + struct.pack("<BB12sII", CMD_FRAME_4GRAY, 0x01 if clear_first else 0x00, h12, len(frame_2bpp), crc)
-    ser.reset_input_buffer()
-    ser.write(hdr)
-    ser.flush()
-    resp = readline_filtered(ser, 4.0)
+    resp = _handshake_frame(ser, hdr, attempts=2)
     if resp != "READY":
         raise RuntimeError(f"Expected READY, got {resp!r}")
     for off in range(0, len(frame_2bpp), CHUNK_SIZE):
@@ -94,7 +129,11 @@ def send_frame(ser: serial.Serial, frame_2bpp: bytes, hash12: str, clear_first: 
         ser.flush()
         if ser.read(1) != b"K":
             raise RuntimeError(f"Chunk ACK failed at offset {off}")
-    done = readline_filtered(ser, 15.0)
+    done = readline_filtered(
+        ser,
+        15.0,
+        accept=lambda line: line.startswith("OK ") or line.startswith("ERR:"),
+    )
     if not done.startswith("OK "):
         raise RuntimeError(f"Frame render failed: {done!r}")
     return done
