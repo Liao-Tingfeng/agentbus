@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentbus"
-version = "0.1.1"
-description = "Agent-Native task blackboard & MCP coordination bus — built for autonomous agents, observed read-only by humans."
+version = "0.2.0"
+description = "Agent-Native headless task framework & MCP coordination bus — built for autonomous agents, observed read-only by humans."
 readme = "README.md"
 license = {file = "LICENSE"}
 authors = [{name = "Leo"}]
