@@ -16,12 +16,18 @@
  *   - cmd 0x03 (CLEAR_WHITE):
  *       -> full BW white wipe, clears NVS hash, replies "OK blank\n"
  *
- * Boot safety: NEVER refreshes the e-paper on boot/reset, so USB reconnects never flicker the screen.
+ * Boot safety:
+ *   - On the very first boot after a fresh flash (NVS hash == "none"), renders an embedded
+ *     100% synthetic welcome dashboard once and stores hash="welcome" in NVS so the user gets
+ *     instant visual confirmation that flashing succeeded.
+ *   - On all subsequent boots / USB reconnects (hash != "none"), NEVER refreshes the e-paper,
+ *     so USB replugs never flicker the screen.
  */
 
 #include <Arduino.h>
 #include <Preferences.h>
 #include "TFT_eSPI.h"
+#include "welcome_screen.h"
 
 #ifndef EPAPER_ENABLE
 #error "Setup520_Seeed_reTerminal_E1001 not active -- check driver.h selects BOARD_SCREEN_COMBO 520"
@@ -115,6 +121,53 @@ static void handle_clear_white() {
   HOST.flush();
 }
 
+static void render_2bpp_buffer(const uint8_t* buf) {
+  // Unpack 2bpp (4 pixels/byte MSB-first) into 4bpp Gray4 sprite (2 pixels/byte)
+  size_t idx = 0;
+  for (int y = 0; y < EPD_HEIGHT; ++y) {
+    for (int x = 0; x < EPD_WIDTH; x += 4) {
+      uint8_t b = buf[idx++];
+      uint8_t p0 = (b >> 6) & 0x03;
+      uint8_t p1 = (b >> 4) & 0x03;
+      uint8_t p2 = (b >> 2) & 0x03;
+      uint8_t p3 = b & 0x03;
+      epaper.drawBufferPixel(x,     y, (uint32_t)((p0 << 4) | p1), 4);
+      epaper.drawBufferPixel(x + 2, y, (uint32_t)((p2 << 4) | p3), 4);
+    }
+  }
+}
+
+static bool decode_welcome_rle(uint8_t* dst, size_t expected_len) {
+  size_t out_pos = 0;
+  for (size_t i = 0; i + 1 < WELCOME_2BPP_RLE_LEN; i += 2) {
+    uint8_t cnt = pgm_read_byte(WELCOME_2BPP_RLE + i);
+    uint8_t val = pgm_read_byte(WELCOME_2BPP_RLE + i + 1);
+    if (cnt == 0 || out_pos + cnt > expected_len) {
+      return false;
+    }
+    memset(dst + out_pos, val, cnt);
+    out_pos += cnt;
+  }
+  return out_pos == expected_len;
+}
+
+static void render_welcome_if_fresh() {
+  if (strcmp(g_last_hash, "none") != 0 || !g_rx_buf) {
+    return;
+  }
+  if (!decode_welcome_rle(g_rx_buf, FRAME_2BPP_BYTES)) {
+    return;
+  }
+  ensure_epaper_ready();
+  epaper.deinitGrayMode();
+  epaper.fillScreen(TFT_WHITE);
+  epaper.update();
+  epaper.initGrayMode(GRAY_LEVEL4);
+  render_2bpp_buffer(g_rx_buf);
+  epaper.update();
+  save_hash("welcome");
+}
+
 static void handle_frame_4gray() {
   uint8_t hdr[21]; // flags(1) + hash(12) + len(4) + crc32(4)
   if (!read_exact(hdr, sizeof(hdr), RX_TIMEOUT_MS)) {
@@ -178,19 +231,7 @@ static void handle_frame_4gray() {
     epaper.initGrayMode(GRAY_LEVEL4);
   }
 
-  // Unpack 2bpp (4 pixels/byte MSB-first) into 4bpp Gray4 sprite (2 pixels/byte)
-  size_t idx = 0;
-  for (int y = 0; y < EPD_HEIGHT; ++y) {
-    for (int x = 0; x < EPD_WIDTH; x += 4) {
-      uint8_t b = g_rx_buf[idx++];
-      uint8_t p0 = (b >> 6) & 0x03;
-      uint8_t p1 = (b >> 4) & 0x03;
-      uint8_t p2 = (b >> 2) & 0x03;
-      uint8_t p3 = b & 0x03;
-      epaper.drawBufferPixel(x,     y, (uint32_t)((p0 << 4) | p1), 4);
-      epaper.drawBufferPixel(x + 2, y, (uint32_t)((p2 << 4) | p3), 4);
-    }
-  }
+  render_2bpp_buffer(g_rx_buf);
 
   epaper.update();
   save_hash(new_hash);
@@ -212,6 +253,10 @@ void setup() {
   if (!g_rx_buf) {
     g_rx_buf = (uint8_t*)malloc(FRAME_2BPP_BYTES);
   }
+
+  // First boot after a fresh flash: draw embedded synthetic welcome board once,
+  // then persist hash="welcome" so all future USB reconnects stay 100% Boot-Safe.
+  render_welcome_if_fresh();
 
   delay(100);
   HOST.printf("\nREADY:E1001-USB %s %lu\n", g_last_hash, (unsigned long)(ESP.getPsramSize() / 1024));
